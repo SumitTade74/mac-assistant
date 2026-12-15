@@ -1,0 +1,73 @@
+# mac-assistant
+
+A local voice assistant for macOS (Apple Silicon). Speech recognition and the LLM run on the Mac; nothing is sent to a cloud AI.
+
+**Pipeline:** "Hey Mac" wake phrase → mlx-whisper (speech-to-text) → keyword router for simple commands → Qwen3 4B Instruct via Ollama with tool calling → Kokoro neural voice (spoken sentence by sentence as the reply streams), with a red Siri-style overlay.
+
+## Use
+```bash
+ollama pull qwen3:4b-instruct-2507-q4_K_M
+uv sync
+uv run assistant.py
+```
+- **"Hey Mac, open Chrome"** runs the command straight away.
+- **"Hey Mac"** on its own plays a chime, then listens for the command.
+- After an answer you have ~6 s to follow up without saying "Hey Mac" again. Say "stop" or "thanks" to end.
+- You can also type commands in the terminal.
+- A glowing orb panel appears top-right while it listens, works and talks. The **◉** menu bar icon can pause listening or quit.
+
+**Run it always (like Siri):** `uv run assistant.py --install` starts it in the background now and at every login, with no terminal needed. Use the ◉ menu to pause it, untick **Start at login**, or quit. `--uninstall` stops and removes it. Log: `~/Library/Logs/mac-assistant.log`. Only one copy runs at a time.
+
+Other modes: `--push` (old press-Enter-to-talk), `--no-hud` (terminal only), `--mic-test` (live meter showing whether it hears your voice and what Whisper transcribes).
+
+Everything it hears without "Hey Mac" is printed dimmed in the terminal, so you can see what it understood.
+
+## Tools
+| Tool | Example |
+|---|---|
+| `open_app` | "open VS Code", "open Outlook" (falls back to the web app if not installed) |
+| `open_website` | "open YouTube in my work profile", "open github dot com" |
+| `open_chrome_profile` | "open Chrome for jane doe 42 at gmail.com" |
+| `open_chrome_bookmark` | "open my Gmail bookmark" (uses the last used Chrome profile unless you name one) |
+| `check_email` | "what are the important mails from the last two days?" |
+| `web_search`, `find_file` | "search for weather in Pune", "find my resume" |
+| `set_volume`, `media_play_pause` | "volume 30", "pause" |
+| `add_reminder`, `get_time`, `battery_status` | |
+| `run_shortcut` | runs any Apple Shortcut by name, so you can add abilities without code |
+
+## Email setup (for `check_email`)
+Reading mail uses IMAP with a Gmail **App Password** stored in the macOS Keychain:
+```bash
+uv run assistant.py --add-mail you@gmail.com
+```
+It prints the steps (2-Step Verification on, then create an app password at myaccount.google.com/apppasswords). Repeat for each account. The first account added is the default. You can ask for another by address or Chrome profile name ("check my Work mail").
+
+Microsoft 365 / Outlook work mail doesn't allow app-password IMAP, so "Outlook" opens Outlook on the web instead.
+
+## Permissions
+macOS asks the first time: **Microphone** (for your terminal app), **Reminders**, and **Spotify/Music** automation. Allow them. If the assistant never hears you, check System Settings › Privacy & Security › Microphone.
+
+## Config (env vars)
+| Var | Default |
+|---|---|
+| `ASSISTANT_USER_NAME` | your first name from your Mac account |
+| `ASSISTANT_MODEL` | `qwen3:4b-instruct-2507-q4_K_M` |
+| `ASSISTANT_WHISPER` | `mlx-community/whisper-small-mlx` |
+| `ASSISTANT_VOICE` | `af_heart` Kokoro voice; also `af_bella`, `am_michael`, `bf_emma`, `bm_george` |
+| `ASSISTANT_VOICE_SPEED` | `1.08` |
+| `ASSISTANT_TTS` | `kokoro`; set to `say` for the macOS voice |
+| `ASSISTANT_KEEP_ALIVE` | `2h` how long the model stays loaded |
+| `ASSISTANT_FOLLOW_UP` | `6` seconds to keep listening after an answer |
+| `ASSISTANT_VAD_THRESHOLD` | `0.5` voice-detector threshold; lower (e.g. `0.35`) if it misses you |
+
+## Files
+- `assistant.py`: entry point, LLM loop, modes, mail setup
+- `mac_tools.py`: the tools
+- `listener.py`: always-on mic, Silero voice detection, wake phrase
+- `hud.py`: overlay and menu bar icon
+- `voice.py`: Kokoro speech, sentence by sentence
+
+## Roadmap
+- [ ] Screen reading: `screencapture` + vision model
+- [ ] Memory over notes with `nomic-embed-text`
+- [ ] Start at login (LaunchAgent)
