@@ -20,7 +20,13 @@ uv run assistant.py
 
 Other modes: `--push` (old press-Enter-to-talk), `--no-hud` (terminal only), `--mic-test` (live meter showing whether it hears your voice and what Whisper transcribes).
 
-Speech without "Hey Mac" is transcribed in memory only to look for the wake word, then thrown away: it is not printed, saved or sent anywhere. Set `ASSISTANT_DEBUG=1` to print it while troubleshooting.
+## How "Hey Mac" works
+A dedicated wake-word model listens for the *sound* of "Hey Mac" and nothing else. It uses openWakeWord's speech features and a small classifier trained by `train_wake.py`. Ordinary conversation is never turned into text. Only when the model fires does Whisper transcribe those few seconds, to double-check the wake phrase and read your command.
+
+- `uv run train_wake.py --record` records you saying "Hey Mac" 20 times, plus 45 s of normal talk, and trains a **personal model**. Recommended, especially with an accent the synthetic voices don't cover. It is saved to `~/.config/mac-assistant/hey_mac.npz` and stays off GitHub.
+- `uv run train_wake.py` retrains the bundled model (`models/hey_mac.npz`) from synthetic voices: 27 Kokoro voices and 26 macOS voices, including Indian English.
+- `uv run assistant.py --mic-test` shows the live "Hey Mac" score.
+- Without a model, or with `ASSISTANT_WAKE=whisper`, it falls back to transcribing speech to spot the phrase.
 
 ## Tools
 | Tool | Example |
@@ -58,12 +64,14 @@ macOS asks the first time: **Microphone** (for your terminal app), **Reminders**
 | `ASSISTANT_TTS` | `kokoro`; set to `say` for the macOS voice |
 | `ASSISTANT_KEEP_ALIVE` | `2h` how long the model stays loaded |
 | `ASSISTANT_FOLLOW_UP` | `6` seconds to keep listening after an answer |
+| `ASSISTANT_WAKE_THRESHOLD` | set by training; lower = more sensitive |
 | `ASSISTANT_VAD_THRESHOLD` | `0.5` voice-detector threshold; lower (e.g. `0.35`) if it misses you |
 
 ## Files
 - `assistant.py`: entry point, LLM loop, modes, mail setup
 - `mac_tools.py`: the tools
 - `listener.py`: always-on mic, Silero voice detection, wake phrase
+- `wakeword.py`, `train_wake.py`: the dedicated "Hey Mac" model and its training
 - `hud.py`: overlay and menu bar icon
 - `voice.py`: Kokoro speech, sentence by sentence
 

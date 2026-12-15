@@ -140,6 +140,42 @@ class Listener:
                     continue
                 return np.concatenate(voiced)
 
+    # ----- dedicated wake word -----
+
+    def wait_for_wake(self, detector) -> tuple[np.ndarray, float]:
+        """Block until the "Hey Mac" model fires. Nothing is transcribed while waiting.
+
+        Returns the last ~2 s of audio (which holds the wake phrase) and the model's score.
+        """
+        detector.reset()
+        ring = collections.deque(maxlen=int(2.0 * SAMPLE_RATE / FRAME))
+        while True:
+            frame = self.q.get()
+            ring.append(frame)
+            score = detector.process(frame)
+            if score >= detector.threshold:
+                return np.concatenate(ring), score
+
+    def continue_speech(self, end_silence: float = 0.7, max_seconds: float = 12.0) -> np.ndarray:
+        """Right after the wake word: keep recording while the user keeps talking
+        ("Hey Mac, open Chrome") and stop at the first pause."""
+        self.vad.reset_states()
+        frames: list[np.ndarray] = []
+        quiet = 0
+        quiet_needed = int(end_silence * SAMPLE_RATE / FRAME)
+        while len(frames) < int(max_seconds * SAMPLE_RATE / FRAME):
+            try:
+                frame = self.q.get(timeout=0.5)
+            except queue.Empty:
+                break
+            frames.append(frame)
+            p = self.speech_prob(frame)
+            self.on_level(p)
+            quiet = 0 if p > VAD_ON else quiet + (p < VAD_OFF)
+            if quiet >= quiet_needed:
+                break
+        return np.concatenate(frames) if frames else np.zeros(0, np.float32)
+
     # ----- speech-to-text -----
 
     def transcribe(self, audio: np.ndarray) -> str:

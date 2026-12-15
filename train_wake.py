@@ -1,0 +1,451 @@
+"""Train the "Hey Mac" wake-word classifier.
+
+  uv run train_wake.py              train from synthetic voices (Kokoro + macOS voices)
+  uv run train_wake.py --record     first record your own voice, then train a personal model
+
+Synthetic clips are cached in ~/.cache/mac-assistant/wakeword, so retraining is quick.
+The bundled model goes to models/hey_mac.npz; a model that includes your recordings goes to
+~/.config/mac-assistant/hey_mac.npz (kept off GitHub) and is preferred when present.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+from pathlib import Path
+
+import numpy as np
+
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+from wakeword import BUNDLED_MODEL, PERSONAL_MODEL, WINDOW, Classifier, feature_extractor  # noqa: E402
+
+SR = 16_000
+CLIP = int(3.0 * SR)  # training buffer length
+CACHE = Path.home() / ".cache/mac-assistant/wakeword"
+USER_DIR = Path.home() / ".config/mac-assistant/wakeword_recordings"
+MAX_FALSE_PER_HOUR = 4.0
+
+KOKORO_VOICES = [
+    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole", "af_nova",
+    "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam",
+    "am_michael", "am_onyx", "am_puck", "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
+]
+SAY_VOICES = [
+    "Aman", "Rishi", "Tara", "Daniel", "Karen", "Moira", "Tessa", "Samantha", "Fred", "Kathy",
+    "Ralph", "Albert", "Junior", "Eddy (English (US))", "Eddy (English (UK))", "Flo (English (US))",
+    "Flo (English (UK))", "Reed (English (US))", "Reed (English (UK))", "Rocko (English (US))",
+    "Sandy (English (US))", "Sandy (English (UK))", "Shelley (English (US))", "Shelley (English (UK))",
+    "Grandma (English (US))", "Grandpa (English (UK))",
+]
+# Voices kept out of training, to measure how well the model handles voices it has never heard.
+HELD_OUT = {"af_nova", "am_liam", "bf_lily", "bm_lewis", "Rishi", "Karen", "Reed (English (UK))", "Flo (English (US))"}
+
+POSITIVE_TEXTS = ["Hey Mac", "Hey Mac!", "Hey, Mac.", "Hey Mac?"]
+CONFUSABLE = [
+    "hey man", "hey Mike", "hey Mark", "hey Matt", "hey mom", "hey mate", "a Mac", "my Mac", "the Mac",
+    "MacBook", "Big Mac", "hey Jack", "hey back", "hey Zack", "hey there", "hey", "Mac", "hey Siri",
+    "hey Google", "okay Google", "hey you", "hey buddy", "hey guys", "hey Meg", "hey Nick", "make",
+    "attack", "pay back", "hey Alexa", "haystack", "hey Mia", "hey Ma'am", "hey Marc", "hey Pat",
+    "head back", "hey, map", "they matched", "hey mic", "may I", "hey Mac and cheese lovers",
+]
+SENTENCES = [
+    "Can you send me the report by tomorrow morning?", "I think we should leave a bit earlier today.",
+    "The meeting has been moved to three o'clock.", "My MacBook battery drains really fast lately.",
+    "I bought a new Mac last week and I love it.", "Hey, can you pass me the charger please?",
+    "What time does the train to Mumbai leave?", "Let's order some pizza for dinner tonight.",
+    "The weather in Pune is quite pleasant this week.", "Please remind me to call the bank.",
+    "I need to finish this presentation before Friday.", "Did you watch the cricket match yesterday?",
+    "Hey everyone, thanks for joining the call.", "Could you open the window, it's getting warm.",
+    "The client wants the new design by Monday.", "My phone is almost out of storage.",
+    "Turn left after the second traffic signal.", "I'll be there in about ten minutes.",
+    "Can you check if the package has arrived?", "We should update the software on the laptop.",
+    "Hey, what are you doing this weekend?", "The coffee machine in the office is broken again.",
+    "I'm going to the gym after work.", "Mac and cheese is my favourite comfort food.",
+    "This code still has a bug in the login page.", "Let me share my screen with you.",
+    "Can you hear me now, is my microphone working?", "The flight was delayed by two hours.",
+    "I forgot my password again, can you reset it?", "Hey man, long time no see!",
+    "My manager approved the leave request.", "Let's meet at the cafe near the station.",
+    "The kids are playing in the garden.", "Please save the file before closing it.",
+    "How much does the new iPhone cost?", "I'm reading a book about machine learning.",
+    "Hey Mike, are you coming to the party?", "Make sure you lock the door when you leave.",
+    "The internet is very slow this afternoon.", "We need more milk and bread from the shop.",
+    "Can you play some music in the background?", "Hey, did you see my message on WhatsApp?",
+    "The report shows a ten percent increase in sales.", "Let's take a short break and come back.",
+    "My Mac keeps asking me to update.", "I'll send you the details by email.",
+    "Hey Matt, the build is failing again.", "The doctor said I should drink more water.",
+    "Open the document and scroll to the last page.", "Thanks a lot, that was really helpful.",
+    "We are planning a trip to Goa in January.", "What's the best way to learn Python?",
+    "Hey Siri, set a timer for five minutes.", "The printer on the second floor is out of paper.",
+    "Can you explain this part one more time?", "My sister is visiting us next month.",
+    "The movie was much better than I expected.", "Hey, back up the database before the update.",
+    "I can't find my keys anywhere.", "The new mac mini is surprisingly fast.",
+    "Let me think about it and get back to you.", "There is a lot of traffic on the highway.",
+    "Please mute yourself if you're not speaking.", "Hey mom, I'll call you after dinner.",
+    "The team did a great job on this release.", "Do you want tea or coffee?",
+    "I'm working from home tomorrow.", "Make a list of everything we need for the trip.",
+    "The stock market went down again today.", "Hey Mark, can you review my pull request?",
+]
+
+
+# ---------- synthesis ----------
+
+def trim(x: np.ndarray) -> np.ndarray:
+    """Cut leading/trailing silence so we know where the phrase ends."""
+    if x.size == 0:
+        return x
+    frames = x[: len(x) // 160 * 160].reshape(-1, 160)
+    rms = np.sqrt((frames ** 2).mean(1))
+    loud = np.where(rms > rms.max() * 0.06)[0]
+    if loud.size == 0:
+        return x
+    return x[max(0, loud[0] * 160 - 800): min(len(x), (loud[-1] + 1) * 160 + 800)]
+
+
+class Synth:
+    def __init__(self):
+        self.kokoro = None
+
+    def kokoro_say(self, text: str, voice: str, speed: float) -> np.ndarray:
+        from scipy.signal import resample_poly
+
+        if self.kokoro is None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                from mlx_audio.tts.utils import load_model
+
+                self.kokoro = load_model("mlx-community/Kokoro-82M-bf16")
+        parts = [np.asarray(r.audio, np.float32).flatten()
+                 for r in self.kokoro.generate(text=text, voice=voice, speed=speed, lang_code=voice[0])]
+        audio = np.concatenate(parts) if parts else np.zeros(0, np.float32)
+        return resample_poly(audio, 2, 3).astype(np.float32)  # 24 kHz -> 16 kHz
+
+    @staticmethod
+    def mac_say(text: str, voice: str, rate: int) -> np.ndarray:
+        import soundfile as sf
+
+        with tempfile.NamedTemporaryFile(suffix=".wav") as f:
+            subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", f.name,
+                            "--data-format=LEI16@16000", text], check=True, capture_output=True)
+            audio, _ = sf.read(f.name, dtype="float32")
+        return audio
+
+    def make(self, text: str, voice: str, speed: float) -> np.ndarray:
+        if voice in KOKORO_VOICES:
+            return trim(self.kokoro_say(text, voice, speed))
+        return trim(self.mac_say(text, voice, int(175 * speed)))
+
+
+def build_set(name: str, jobs: list[tuple[str, str, float]], synth: Synth) -> list[dict]:
+    path = CACHE / f"{name}.npy"
+    if path.exists():
+        return list(np.load(path, allow_pickle=True))
+    out, t0 = [], time.time()
+    for i, (text, voice, speed) in enumerate(jobs, 1):
+        try:
+            audio = synth.make(text, voice, speed)
+            if audio.size > SR * 0.2:
+                out.append({"audio": audio, "voice": voice, "text": text})
+        except Exception as e:
+            print(f"  skip {voice!r} {text!r}: {e}")
+        if i % 100 == 0 or i == len(jobs):
+            print(f"  {name}: {i}/{len(jobs)} ({time.time() - t0:.0f}s)")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    np.save(path, np.array(out, dtype=object), allow_pickle=True)
+    return out
+
+
+def synthesize(rng: random.Random) -> tuple[list[dict], list[dict]]:
+    synth = Synth()
+    voices = KOKORO_VOICES + SAY_VOICES
+    pos_jobs = [(t, v, s) for v in voices for t in rng.sample(POSITIVE_TEXTS, 2) for s in (0.85, 1.0, 1.15, 1.3)]
+    neg_jobs = [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in CONFUSABLE for v in rng.sample(voices, 12)]
+    neg_jobs += [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in SENTENCES for v in rng.sample(voices, 5)]
+    extra_jobs = [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in CONFUSABLE for v in rng.sample(voices, 12)]
+    extra_jobs += [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in SENTENCES for v in rng.sample(voices, 6)]
+    print(f"Synthesizing {len(pos_jobs)} 'Hey Mac' clips and {len(neg_jobs) + len(extra_jobs)} other phrases "
+          "(cached after the first run)…")
+    return (build_set("positives", pos_jobs, synth),
+            build_set("negatives", neg_jobs, synth) + build_set("negatives_extra", extra_jobs, synth))
+
+
+# ---------- your own voice ----------
+
+def record_user() -> None:
+    import sounddevice as sd
+    import soundfile as sf
+
+    USER_DIR.mkdir(parents=True, exist_ok=True)
+    (USER_DIR / "pos").mkdir(exist_ok=True)
+    (USER_DIR / "neg").mkdir(exist_ok=True)
+    print("\nWe'll record your voice. Speak at your normal distance from the Mac.\n")
+    n = 20
+    for i in range(n):
+        input(f"[{i + 1}/{n}] Press Enter, then say “Hey Mac” once (vary tone and speed a little)…")
+        a = sd.rec(int(2.2 * SR), samplerate=SR, channels=1, dtype="float32")
+        sd.wait()
+        a = trim(a[:, 0])
+        if np.abs(a).max() < 0.003:
+            print("   too quiet, skipped")
+            continue
+        sf.write(USER_DIR / f"pos/{int(time.time() * 1000)}.wav", a, SR)
+    input("\nNow press Enter and talk normally for 45 seconds about anything, WITHOUT saying “Hey Mac”…")
+    a = sd.rec(45 * SR, samplerate=SR, channels=1, dtype="float32")
+    for s in range(45, 0, -5):
+        print(f"   {s}s…", end="\r", flush=True)
+        time.sleep(5)
+    sd.wait()
+    sf.write(USER_DIR / f"neg/{int(time.time())}.wav", a[:, 0], SR)
+    input("\nLast one: press Enter and stay quiet for 15 seconds (room noise)…")
+    a = sd.rec(15 * SR, samplerate=SR, channels=1, dtype="float32")
+    sd.wait()
+    sf.write(USER_DIR / f"neg/noise_{int(time.time())}.wav", a[:, 0], SR)
+    print("Saved. Training now.\n")
+
+
+def load_user() -> tuple[list[np.ndarray], list[np.ndarray]]:
+    import soundfile as sf
+
+    pos = [sf.read(p, dtype="float32")[0] for p in sorted((USER_DIR / "pos").glob("*.wav"))]
+    neg = [sf.read(p, dtype="float32")[0] for p in sorted((USER_DIR / "neg").glob("*.wav"))]
+    return pos, neg
+
+
+# ---------- augmentation ----------
+
+def noise_bank(user_neg: list[np.ndarray]) -> list[np.ndarray]:
+    rng = np.random.default_rng(0)
+    bank = []
+    white = rng.normal(0, 1, SR * 20).astype(np.float32)
+    pink = np.cumsum(white) ; pink -= np.convolve(pink, np.ones(400) / 400, mode="same")
+    for n in (white, pink.astype(np.float32)):
+        bank.append(n / (np.abs(n).max() + 1e-9))
+    room = CACHE / "room_noise.npy"  # optional: a recording of your quiet room
+    if room.exists():
+        bank.append(np.load(room).astype(np.float32))
+    bank += [n for n in user_neg if n.size > SR]
+    return bank
+
+
+def place(clip: np.ndarray, end_at: int, length: int = CLIP) -> np.ndarray:
+    """Put clip into a buffer so that it ends at sample `end_at` (may be past the end = cut off)."""
+    buf = np.zeros(length, np.float32)
+    start = end_at - len(clip)
+    a, b = max(0, start), min(length, end_at)
+    if b > a:
+        buf[a:b] = clip[a - start: b - start]
+    return buf
+
+
+def augment(buf: np.ndarray, rng: np.random.Generator, noises: list[np.ndarray], babble: list[np.ndarray]) -> np.ndarray:
+    peak = np.abs(buf).max()
+    if peak > 0:
+        buf = buf / peak * np.exp(rng.uniform(np.log(0.01), np.log(0.8)))  # quiet MacBook mic … loud
+    level = max(np.abs(buf).max(), 0.01)
+    n = noises[rng.integers(len(noises))]
+    off = rng.integers(0, max(1, len(n) - len(buf)))
+    seg = np.resize(n[off: off + len(buf)], len(buf))
+    buf = buf + seg / (np.abs(seg).max() + 1e-9) * level * rng.uniform(0.0, 0.35)
+    if babble and rng.random() < 0.3:  # someone else talking quietly in the background
+        b = babble[rng.integers(len(babble))]
+        buf = buf + place(b, rng.integers(len(b) // 2, len(buf) + len(b) // 2), len(buf)) / (np.abs(b).max() + 1e-9) * level * rng.uniform(0.05, 0.3)
+    return buf
+
+
+def to_pcm(x: np.ndarray) -> np.ndarray:
+    return np.clip(x * 32767, -32768, 32767).astype(np.int16)
+
+
+# ---------- features ----------
+
+def embed_last(f, buffers: list[np.ndarray]) -> np.ndarray:
+    out = []
+    for i in range(0, len(buffers), 256):
+        batch = np.stack([to_pcm(b) for b in buffers[i: i + 256]])
+        out.append(f.embed_clips(batch, batch_size=64)[:, -WINDOW:, :])
+    return np.concatenate(out) if out else np.zeros((0, WINDOW, 96), np.float32)
+
+
+def stream_windows(f, audio: np.ndarray, stride: int = 2, piece_s: float = 30.0) -> np.ndarray:
+    """All 16-frame windows over a long recording (one frame = 80 ms), 30 s at a time to save memory."""
+    out, piece, overlap = [], int(piece_s * SR), int(2.5 * SR)
+    for start in range(0, max(1, len(audio) - overlap), piece):
+        emb = f._get_embeddings(to_pcm(audio[start: start + piece + overlap]))
+        if len(emb) >= WINDOW:
+            out.append(np.stack([emb[i - WINDOW: i] for i in range(WINDOW, len(emb) + 1, stride)]))
+    return np.concatenate(out).astype(np.float32) if out else np.zeros((0, WINDOW, 96), np.float32)
+
+
+def make_stream(clips: list[np.ndarray], rng: np.random.Generator, noises) -> np.ndarray:
+    """Join phrases into one long recording. Gaps are long enough that "hey" + "Mac" from two
+    different phrases can't accidentally form a real "Hey Mac"; each phrase gets its own volume."""
+    parts = []
+    for c in clips:
+        parts.append(np.zeros(int(rng.uniform(1.6, 2.6) * SR), np.float32))
+        parts.append(augment(c.copy(), rng, noises, []))
+    s = np.concatenate(parts) if parts else np.zeros(SR, np.float32)
+    n = noises[rng.integers(len(noises))]
+    bed = np.resize(n, len(s)) / (np.abs(n).max() + 1e-9) * 0.004  # quiet room noise under everything
+    return (s + bed).astype(np.float32)
+
+
+# ---------- model ----------
+
+def train_classifier(X: np.ndarray, y: np.ndarray, w: np.ndarray, epochs: int = 40):
+    import torch
+    from torch import nn
+
+    torch.manual_seed(0)
+    net = nn.Sequential(
+        nn.Flatten(), nn.Dropout(0.1), nn.Linear(WINDOW * 96, 128), nn.LayerNorm(128), nn.ReLU(), nn.Dropout(0.3),
+        nn.Linear(128, 128), nn.LayerNorm(128), nn.ReLU(), nn.Dropout(0.3), nn.Linear(128, 1),
+    )
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=1e-3)
+    Xt, yt, wt = (torch.tensor(a, dtype=torch.float32) for a in (X, y, w))
+    n = len(Xt)
+    net.train()
+    for epoch in range(epochs):
+        perm = torch.randperm(n)
+        total = 0.0
+        for i in range(0, n, 256):
+            b = perm[i: i + 256]
+            logits = net(Xt[b])[:, 0]
+            loss = (nn.functional.binary_cross_entropy_with_logits(logits, yt[b], reduction="none") * wt[b]).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            total += loss.item() * len(b)
+        if (epoch + 1) % 10 == 0:
+            print(f"  epoch {epoch + 1}: loss {total / n:.4f}")
+    net.eval()
+    lin = [m for m in net if isinstance(m, nn.Linear)]
+    ln = [m for m in net if isinstance(m, nn.LayerNorm)]
+    p = lambda t: t.detach().numpy().astype(np.float32)  # noqa: E731
+    return {
+        "w0": p(lin[0].weight.T), "b0": p(lin[0].bias), "g0": p(ln[0].weight), "beta0": p(ln[0].bias),
+        "w1": p(lin[1].weight.T), "b1": p(lin[1].bias), "g1": p(ln[1].weight), "beta1": p(ln[1].bias),
+        "w_out": p(lin[2].weight.T), "b_out": p(lin[2].bias),
+    }
+
+
+def count_activations(scores: np.ndarray, thr: float, refractory: int = 12) -> int:
+    hits, last = 0, -refractory
+    for i, s in enumerate(scores):
+        if s >= thr and i - last >= refractory:
+            hits, last = hits + 1, i
+    return hits
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--record", action="store_true", help="record your own voice first (recommended)")
+    ap.add_argument("--synthetic-only", action="store_true", help="ignore saved recordings of your voice")
+    args = ap.parse_args()
+
+    if args.record:
+        record_user()
+    user_pos, user_neg = ([], []) if args.synthetic_only else load_user()
+    personal = bool(user_pos)
+
+    rng_py, rng = random.Random(0), np.random.default_rng(0)
+    pos, neg = synthesize(rng_py)
+    print(f"{len(pos)} positive clips, {len(neg)} negative clips, {len(user_pos)} of your recordings")
+
+    f = feature_extractor(ncpu=os.cpu_count() or 4)
+    noises = noise_bank(user_neg)
+    babble = [c["audio"] for c in neg if c["text"] in SENTENCES]
+
+    def positives(clips, copies):
+        bufs = []
+        for c in clips:
+            for _ in range(copies):
+                end = CLIP - int(rng.uniform(0.0, 0.3) * SR)
+                bufs.append(augment(place(c, end), rng, noises, babble))
+        return bufs
+
+    def partials(clips, copies):  # "Hey Ma…" cut before the end: must NOT fire yet
+        bufs = []
+        for c in clips:
+            for _ in range(copies):
+                end = CLIP + int(rng.uniform(0.25, 0.7) * SR)
+                bufs.append(augment(place(c, end), rng, noises, babble))
+        return bufs
+
+    def fit(pos_clips: list[np.ndarray], neg_clips: list[np.ndarray]) -> dict:
+        t0 = time.time()
+        Xp = embed_last(f, positives(pos_clips, 8))
+        Xpart = embed_last(f, partials(pos_clips, 2))
+        # Other phrases placed exactly like the positives (ending at the window's edge after silence),
+        # so the model has to learn the sound of "Hey Mac", not "a short phrase just ended".
+        Xaligned = embed_last(f, positives(neg_clips, 3) + partials(neg_clips, 1))
+        neg_stream = make_stream(rng.permutation(np.array(neg_clips, dtype=object)).tolist(), rng, noises)
+        Xn = stream_windows(f, neg_stream, stride=2)
+        noise_only = np.concatenate([
+            np.resize(n[o: o + CLIP], CLIP) / (np.abs(n).max() + 1e-9) * np.exp(rng.uniform(np.log(0.002), np.log(0.3)))
+            for n in noises for o in rng.integers(0, max(1, len(n) - CLIP), 40)
+        ]).astype(np.float32)
+        Xnoise = stream_windows(f, noise_only, stride=3)
+        extra = [stream_windows(f, u, stride=1) for u in user_neg if u.size > SR * 2]
+        Xuser = np.concatenate(extra) if extra else np.zeros((0, WINDOW, 96), np.float32)
+        n_neg = len(Xpart) + len(Xaligned) + len(Xn) + len(Xnoise) + len(Xuser)
+        print(f"  {len(Xp)} positive and {n_neg} negative windows in {time.time() - t0:.0f}s; training…")
+        X = np.concatenate([Xp, Xpart, Xaligned, Xn, Xnoise, Xuser]).astype(np.float32)
+        y = np.concatenate([np.ones(len(Xp)), np.zeros(n_neg)]).astype(np.float32)
+        w = np.ones(len(X), np.float32)
+        w[: len(Xp)] = n_neg / max(1, len(Xp)) * 0.5  # balance classes
+        if len(Xuser):
+            w[-len(Xuser):] = 3.0  # your own talking: extra important not to fire
+        return train_classifier(X, y, w)
+
+    out = BUNDLED_MODEL if not personal else PERSONAL_MODEL
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp.npz")
+
+    # 1) Train without some voices and test on them, to pick the threshold honestly.
+    print("Step 1/2: training without 8 voices, to test on voices it has never heard…")
+    held = lambda c: c["voice"] in HELD_OUT  # noqa: E731
+    weights = fit([c["audio"] for c in pos if not held(c)] + user_pos * 6,
+                  [c["audio"] for c in neg if not held(c)])
+    np.savez(tmp, **weights, threshold=np.float32(0.5))
+    clf = Classifier(tmp)
+
+    def peak(audio):  # the highest score while one phrase is spoken in a quiet room
+        buf = augment(np.concatenate([np.zeros(SR, np.float32), audio, np.zeros(SR, np.float32)]), rng, noises, [])
+        win = stream_windows(f, buf, stride=1)
+        return float(clf(win).max()) if len(win) else 0.0
+
+    pos_scores = np.array([peak(c["audio"]) for c in pos if held(c) for _ in range(3)])
+    tricky = np.array([peak(c["audio"]) for c in neg if held(c) and c["text"] in CONFUSABLE])
+    normal = np.array([peak(c["audio"]) for c in neg if held(c) and c["text"] in SENTENCES])
+    print(f"\nTest on unseen voices: {len(pos_scores)} 'Hey Mac', {len(tricky)} similar-sounding phrases, "
+          f"{len(normal)} normal sentences")
+    results = []
+    for thr in (0.2, 0.3, 0.5, 0.7, 0.9, 0.95, 0.98):
+        recall, ft, fn = (pos_scores >= thr).mean(), (tricky >= thr).mean(), (normal >= thr).mean()
+        results.append((thr, recall, ft, fn))
+        print(f"  threshold {thr:.2f}: catches {recall:6.1%} of 'Hey Mac' · fires on {ft:5.1%} of similar phrases, "
+              f"{fn:5.1%} of normal sentences")
+    # Whisper double-checks every trigger, so an occasional false trigger is harmless; missing
+    # the user is not. Pick the best trade-off: recall minus the false-trigger rates.
+    thr = max(results, key=lambda r: r[1] - 0.5 * r[2] - 2 * r[3])[0]
+    if personal:
+        mine = np.array([peak(a) for a in user_pos])
+        print(f"  your own recordings (also in training): {(mine >= thr).mean():.0%} caught at {thr}")
+    tmp.unlink(missing_ok=True)
+
+    # 2) Final model: every voice, including the ones held out above.
+    print("\nStep 2/2: training the final model on all voices…")
+    weights = fit([c["audio"] for c in pos] + user_pos * 6, [c["audio"] for c in neg])
+    np.savez(out, **weights, threshold=np.float32(thr))
+    print(f"\n✅ Saved {out} (threshold {thr}). Restart the assistant to use it: uv run assistant.py --install")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

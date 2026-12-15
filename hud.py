@@ -67,6 +67,8 @@ class OrbView(NSView):
         return False
 
     def tick_(self, timer):
+        if self.window() is None or not self.window().isVisible():
+            return  # hidden: no animation, no CPU
         speed = {"thinking": 0.16, "speaking": 0.11}.get(self.state, 0.07)
         self.phase += speed
         self.level *= 0.85  # decay toward calm between mic updates

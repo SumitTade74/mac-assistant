@@ -42,7 +42,8 @@ MODEL = os.getenv("ASSISTANT_MODEL", "qwen3:4b-instruct-2507-q4_K_M")
 WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
 KEEP_ALIVE = os.getenv("ASSISTANT_KEEP_ALIVE", "2h")  # how long Ollama keeps the model in memory
 FOLLOW_UP_SECONDS = float(os.getenv("ASSISTANT_FOLLOW_UP", "6"))
-DEBUG = os.getenv("ASSISTANT_DEBUG") == "1"  # print speech heard without the wake word
+DEBUG = os.getenv("ASSISTANT_DEBUG") == "1"
+STRONG_WAKE = 0.97  # a wake score this high is trusted even if Whisper misspells "Hey Mac"  # print speech heard without the wake word
 
 
 def _user_first_name() -> str:
@@ -251,6 +252,21 @@ def reply_aloud(text: str, history: list[dict], hud, voice: Voice) -> str:
     return reply
 
 
+def load_detector():
+    """The dedicated "Hey Mac" model, or None to fall back to Whisper-based wake detection."""
+    if os.getenv("ASSISTANT_WAKE", "model") == "whisper":
+        return None
+    try:
+        from wakeword import WakeWordDetector
+
+        det = WakeWordDetector()
+        print(f"Wake word model: {det.path} (threshold {det.threshold:.2f})")
+        return det
+    except Exception as e:
+        print(f"(wake word model unavailable, using Whisper to spot “Hey Mac”: {e})")
+        return None
+
+
 def is_stop(text: str) -> bool:
     return text.lower().strip(" .!?,") in STOP_PHRASES
 
@@ -264,6 +280,7 @@ class Assistant:
         self.lock = threading.Lock()  # one command at a time (voice or typed)
         self.listener = Listener(WHISPER, on_level=hud.level)
         self.voice = Voice()
+        self.detector = load_detector()
 
     def handle(self, text: str) -> None:
         with self.lock:
@@ -307,18 +324,12 @@ class Assistant:
         print('✅ Ready. Say "Hey Mac" (or type a command below). Ctrl+C to quit.\n')
 
         while True:
-            audio = self.listener.next_utterance()
-            if self.hud.paused:
+            if self.detector:
+                command = self._wait_dedicated()
+            else:
+                command = self._wait_whisper()
+            if command is None:
                 continue
-            text = self.listener.transcribe(audio)
-            if not text:
-                continue
-            woke, command = split_wake(text)
-            if not woke:
-                if DEBUG:  # never record what people say unless debugging is switched on
-                    print(dim(f"  · heard “{text}” (no “Hey Mac”)"))
-                continue
-            print(dim("  · wake word"))
             if not command:
                 chime()
                 self.hud.listening()
@@ -327,6 +338,42 @@ class Assistant:
                     self.hud.hide()
                     continue
             self.conversation(command)
+
+    def _wait_dedicated(self) -> str | None:
+        """Wake-word model: nothing is transcribed until it hears "Hey Mac".
+
+        Returns the command after the wake phrase ("" if there was none), or None for a false alarm.
+        """
+        wake_audio, score = self.listener.wait_for_wake(self.detector)
+        if self.hud.paused:
+            return None
+        self.hud.listening()
+        audio = np.concatenate([wake_audio, self.listener.continue_speech()])
+        text = self.listener.transcribe(audio)  # Whisper double-checks and reads the command
+        woke, command = split_wake(text)
+        if not woke and score >= STRONG_WAKE and len(text.split()) <= 2:
+            woke, command = True, ""  # the model is sure; Whisper just misspelled "Hey Mac"
+        if not woke:
+            if DEBUG:
+                print(dim(f"  · false alarm ({score:.2f}): “{text}”"))
+            self.hud.hide()
+            return None
+        print(dim(f"  · wake word ({score:.2f})"))
+        return command
+
+    def _wait_whisper(self) -> str | None:
+        """Fallback without a trained model: transcribe speech and look for "Hey Mac"."""
+        audio = self.listener.next_utterance()
+        if self.hud.paused:
+            return None
+        text = self.listener.transcribe(audio)
+        woke, command = split_wake(text)
+        if not woke:
+            if DEBUG:  # never record what people say unless debugging is switched on
+                print(dim(f"  · heard “{text}” (no “Hey Mac”)"))
+            return None
+        print(dim("  · wake word"))
+        return command
 
     def stdin_loop(self) -> None:
         while True:
@@ -494,8 +541,12 @@ def set_login(on: bool) -> None:
 def install() -> None:
     set_login(True)
     subprocess.run(["launchctl", "bootout", f"{DOMAIN}/{LABEL}"], capture_output=True)
-    r = subprocess.run(["launchctl", "bootstrap", DOMAIN, str(PLIST)], capture_output=True, text=True)
-    if r.returncode != 0:
+    for _ in range(10):  # the old copy may take a few seconds to stop
+        r = subprocess.run(["launchctl", "bootstrap", DOMAIN, str(PLIST)], capture_output=True, text=True)
+        if r.returncode == 0:
+            break
+        time.sleep(1)
+    else:
         sys.exit(f"launchctl failed: {r.stderr.strip()}")
     print("✅ Mac Assistant now runs in the background and starts at every login.\n"
           "   Say “Hey Mac” once ◉ appears in the menu bar (about 10 seconds).\n"
@@ -537,35 +588,33 @@ def add_mail(address: str) -> None:
     print(f"✅ Signed in and saved to the macOS Keychain. Accounts: {', '.join(accounts)}")
 
 
-def mic_test(seconds: int = 20) -> None:
-    """Live meter: how sure the voice detector is that you're speaking, and what Whisper hears."""
+def mic_test(seconds: int = 30) -> None:
+    """Live meter: voice level and the "Hey Mac" model's score. Other speech is not transcribed."""
     import time
-    from listener import FRAME, VAD_ON
+    from listener import VAD_ON
 
     listener = Listener(WHISPER)
-    print(f"Mic: {sd.query_devices(kind='input')['name']}. Loading models…")
-    listener.warm_up()
-    print(f"Say “Hey Mac, what time is it” a few times. {seconds}s. (| = speech threshold)\n")
+    detector = load_detector()
+    if detector is None:
+        sys.exit("No wake word model. Train one: uv run train_wake.py")
+    print(f"Mic: {sd.query_devices(kind='input')['name']}.")
+    print(f"Say “Hey Mac” several times, and also talk normally. {seconds}s.\n")
     listener.start()
-    end = time.time() + seconds
-    voiced, quiet = [], 0
+    end, last_hit = time.time() + seconds, 0.0
+    peak = 0.0
     while time.time() < end:
         frame = listener.q.get()
         p = listener.speech_prob(frame)
-        rms = float(np.sqrt(np.mean(frame * frame)))
-        mark = int(VAD_ON * 40)
-        bar = ("█" * int(p * 40)).ljust(40)
-        print(f"\r{bar[:mark]}|{bar[mark + 1:]} voice {p:.2f}  volume {rms:.4f}", end="", flush=True)
-        if p > VAD_ON or voiced:
-            voiced.append(frame)
-            quiet = quiet + 1 if p < VAD_ON - 0.15 else 0
-            if quiet > 20:
-                text = listener.transcribe(np.concatenate(voiced))
-                woke, cmd = split_wake(text)
-                print(f"\n  heard: “{text}”" + ("  ✅ wake word" if woke else ""))
-                voiced, quiet = [], 0
-    print("\n\nIf voice never passes | while you talk: raise Input volume in System Settings › Sound,"
-          "\nor try ASSISTANT_VAD_THRESHOLD=0.35 (lower = more sensitive).")
+        score = detector.process(frame)
+        peak = max(peak * 0.9, score)
+        mark = int(detector.threshold * 30)
+        bar = ("█" * int(peak * 30)).ljust(30)
+        print(f"\r voice {'▮' if p > VAD_ON else '▯'}   Hey Mac score {bar[:mark]}|{bar[mark + 1:]} {peak:.2f}",
+              end="", flush=True)
+        if score >= detector.threshold and time.time() - last_hit > 1.0:
+            last_hit = time.time()
+            print(f"\n  ✅ “Hey Mac” detected ({score:.2f})")
+    print("\n\nIf it misses you, train with your own voice: uv run train_wake.py --record")
 
 
 def main() -> None:
