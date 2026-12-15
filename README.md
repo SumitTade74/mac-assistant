@@ -20,7 +20,7 @@ uv run assistant.py
 
 Other modes: `--push` (old press-Enter-to-talk), `--no-hud` (terminal only), `--mic-test` (live meter showing whether it hears your voice and what Whisper transcribes).
 
-Everything it hears without "Hey Mac" is printed dimmed in the terminal, so you can see what it understood.
+Speech without "Hey Mac" is transcribed in memory only to look for the wake word, then thrown away: it is not printed, saved or sent anywhere. Set `ASSISTANT_DEBUG=1` to print it while troubleshooting.
 
 ## Tools
 | Tool | Example |

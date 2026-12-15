@@ -42,6 +42,7 @@ MODEL = os.getenv("ASSISTANT_MODEL", "qwen3:4b-instruct-2507-q4_K_M")
 WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
 KEEP_ALIVE = os.getenv("ASSISTANT_KEEP_ALIVE", "2h")  # how long Ollama keeps the model in memory
 FOLLOW_UP_SECONDS = float(os.getenv("ASSISTANT_FOLLOW_UP", "6"))
+DEBUG = os.getenv("ASSISTANT_DEBUG") == "1"  # print speech heard without the wake word
 
 
 def _user_first_name() -> str:
@@ -314,7 +315,8 @@ class Assistant:
                 continue
             woke, command = split_wake(text)
             if not woke:
-                print(dim(f"  · heard “{text}” (no “Hey Mac”)"))
+                if DEBUG:  # never record what people say unless debugging is switched on
+                    print(dim(f"  · heard “{text}” (no “Hey Mac”)"))
                 continue
             print(dim("  · wake word"))
             if not command:
