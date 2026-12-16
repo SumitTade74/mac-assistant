@@ -75,6 +75,7 @@ macOS asks the first time: **Microphone** (for your terminal app), **Reminders**
 - `hud.py`: overlay and menu bar icon
 - `voice.py`: Kokoro speech, sentence by sentence
 - `robot_server.py`, `robot_client.py`: Buddy, the brain for an ESP32 robot, and a test client
+- `robot_firmware/`: PlatformIO project for the robot's ESP32 (face test so far)
 
 ## Roadmap
 - [ ] Screen reading: `screencapture` + vision model
@@ -82,7 +83,7 @@ macOS asks the first time: **Microphone** (for your terminal app), **Reminders**
 - [ ] Start at login (LaunchAgent)
 
 ## Buddy: brain for an ESP32 desk robot
-`robot_server.py` turns this Mac into the brain of a small robot friend (ESP32-S3 with mic, speaker and OLED eyes) over local Wi-Fi. It reuses the same Whisper, Ollama and Kokoro pipeline, with a friendly "Buddy" personality instead of the Mac-control tools. The robot can't open apps or read email.
+`robot_server.py` turns this Mac into the brain of a small robot friend (ESP32-S3 with mic, speaker and a TFT face) over local Wi-Fi. It reuses the same Whisper, Ollama and Kokoro pipeline, with a friendly "Buddy" personality instead of the Mac-control tools. The robot can't open apps or read email.
 
 ```bash
 uv run robot_server.py      # prints ws://<mac-ip>:8765 and the robot's token
@@ -101,3 +102,32 @@ The WebSocket protocol (JSON control messages plus 16 kHz 16-bit mono PCM audio)
 | `BUDDY_PORT` | `8765` |
 | `BUDDY_MODEL` | same as `ASSISTANT_MODEL` |
 | `BUDDY_DB` | `~/.config/mac-assistant/buddy.db` |
+
+### Robot face (`robot_firmware/`)
+A PlatformIO project with animated eyes for the 8 emotions. Tap the screen to step through them, or type an emotion name in the Serial Monitor. It runs at about 20 fps.
+
+Hardware: ESP32-S3 DevKitC-1 **N8R8** and a Waveshare 3.2" TFT Touch Shield. The shield has an **ILI9341** display at **240×320**, even when the board is printed "320×480", plus XPT2046 touch.
+
+| Shield (yellow header) | ESP32-S3 |
+|---|---|
+| SCLK | GPIO 12 |
+| MISO | GPIO 13 |
+| MOSI | GPIO 11 |
+| LCD_CS | GPIO 10 |
+| LCD_DC | GPIO 9 |
+| LCD_RST | GPIO 14 |
+| LCD_BL | GPIO 21 |
+| TP_CS | GPIO 1 |
+| 5V / GND (red header) | 5V / GND |
+
+TP_IRQ, TP_BUSY and SD_CS stay unconnected.
+
+**Gotchas:**
+- **SPI Config switch:** on the back of the shield, it must be on **SCLK\D13 / MISO\D12 / MOSI\D11**. The factory setting, ICSP, disconnects the yellow SCLK/MISO/MOSI pins, and the screen stays white.
+- **Board memory:** the N8R8 needs `memory_type = qio_opi`. The `opi_opi` setting for N32R8 boards makes it crash at boot with "Octal Flash option selected, but EFUSE not configured".
+- **Display chip:** a 320×480 driver (ILI9488/ST7796) gives solid colours that look right but turns every image into stripes, because the rows are too long for this 240-wide panel.
+
+```bash
+cd robot_firmware && pio run -t upload && pio device monitor
+```
+Plug the board into the port labelled **UART**.

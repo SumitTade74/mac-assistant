@@ -33,6 +33,7 @@ CLIP = int(3.0 * SR)  # training buffer length
 CACHE = Path.home() / ".cache/mac-assistant/wakeword"
 USER_DIR = Path.home() / ".config/mac-assistant/wakeword_recordings"
 MAX_FALSE_PER_HOUR = 4.0
+MY_WEIGHT = 4  # each of your "Hey Mac" takes counts this many times
 WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
 PAUSE_FILE = Path.home() / ".config/mac-assistant/paused"  # the assistant ignores "Hey Mac" while this exists
 
@@ -261,7 +262,7 @@ def record_user() -> None:
     print("Saved. Training now.\n")
 
 
-def load_user() -> tuple[list[np.ndarray], list[np.ndarray]]:
+def load_user() -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     """Your recordings. "Hey Mac" takes are re-checked, so old bad takes are skipped, not learned."""
     import soundfile as sf
 
@@ -274,13 +275,15 @@ def load_user() -> tuple[list[np.ndarray], list[np.ndarray]]:
             pos.append(clip)
     if skipped:
         print(f"Skipping {skipped} of your “Hey Mac” takes that were silent, unclear or had other speech.")
-    neg = [sf.read(p, dtype="float32")[0] for p in sorted((USER_DIR / "neg").glob("*.wav"))]
-    return pos, neg
+    files = sorted((USER_DIR / "neg").glob("*.wav"))
+    talk = [sf.read(p, dtype="float32")[0] for p in files if not p.name.startswith("noise_")]
+    noise = [sf.read(p, dtype="float32")[0] for p in files if p.name.startswith("noise_")]
+    return pos, talk, noise
 
 
 # ---------- augmentation ----------
 
-def noise_bank(user_neg: list[np.ndarray]) -> list[np.ndarray]:
+def noise_bank(user_noise: list[np.ndarray]) -> list[np.ndarray]:
     rng = np.random.default_rng(0)
     bank = []
     white = rng.normal(0, 1, SR * 20).astype(np.float32)
@@ -290,7 +293,7 @@ def noise_bank(user_neg: list[np.ndarray]) -> list[np.ndarray]:
     room = CACHE / "room_noise.npy"  # optional: a recording of your quiet room
     if room.exists():
         bank.append(np.load(room).astype(np.float32))
-    bank += [n for n in user_neg if n.size > SR]
+    bank += [n for n in user_noise if n.size > SR]  # quiet-room recordings only, never your talking
     return bank
 
 
@@ -411,7 +414,7 @@ def main() -> None:
 
     if args.record:
         record_user()
-    user_pos, user_neg = ([], []) if args.synthetic_only else load_user()
+    user_pos, user_talk, user_noise = ([], [], []) if args.synthetic_only else load_user()
     personal = bool(user_pos)
 
     rng_py, rng = random.Random(0), np.random.default_rng(0)
@@ -419,7 +422,7 @@ def main() -> None:
     print(f"{len(pos)} positive clips, {len(neg)} negative clips, {len(user_pos)} of your recordings")
 
     f = feature_extractor(ncpu=os.cpu_count() or 4)
-    noises = noise_bank(user_neg)
+    noises = noise_bank(user_noise)
     babble = [c["audio"] for c in neg if c["text"] in SENTENCES]
 
     def positives(clips, copies):
@@ -438,7 +441,7 @@ def main() -> None:
                 bufs.append(augment(place(c, end), rng, noises, babble))
         return bufs
 
-    def fit(pos_clips: list[np.ndarray], neg_clips: list[np.ndarray]) -> dict:
+    def fit(pos_clips: list[np.ndarray], neg_clips: list[np.ndarray], my_talk: list[np.ndarray]) -> dict:
         t0 = time.time()
         Xp = embed_last(f, positives(pos_clips, 8))
         Xpart = embed_last(f, partials(pos_clips, 2))
@@ -452,7 +455,7 @@ def main() -> None:
             for n in noises for o in rng.integers(0, max(1, len(n) - CLIP), 40)
         ]).astype(np.float32)
         Xnoise = stream_windows(f, noise_only, stride=3)
-        extra = [stream_windows(f, u, stride=1) for u in user_neg if u.size > SR * 2]
+        extra = [stream_windows(f, u, stride=1) for u in my_talk + user_noise if u.size > SR * 2]
         Xuser = np.concatenate(extra) if extra else np.zeros((0, WINDOW, 96), np.float32)
         n_neg = len(Xpart) + len(Xaligned) + len(Xn) + len(Xnoise) + len(Xuser)
         print(f"  {len(Xp)} positive and {n_neg} negative windows in {time.time() - t0:.0f}s; training…")
@@ -468,41 +471,75 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp.npz")
 
-    # 1) Train without some voices and test on them, to pick the threshold honestly.
-    print("Step 1/2: training without 8 voices, to test on voices it has never heard…")
+    # 1) Train without some voices (and, for a personal model, without a quarter of your takes and
+    #    part of your talking), then test on exactly what it didn't see, to pick the threshold honestly.
+    my_test = user_pos[::4]
+    my_train = [a for i, a in enumerate(user_pos) if i % 4]
+    talk_train = [t[: int(len(t) * 0.65)] for t in user_talk]
+    talk_test = [t[int(len(t) * 0.65):] for t in user_talk]
+    print("Step 1/2: training without some voices" + (" and some of your recordings" if personal else "")
+          + ", to test on what it has never heard…")
     held = lambda c: c["voice"] in HELD_OUT  # noqa: E731
-    weights = fit([c["audio"] for c in pos if not held(c)] + user_pos * 6,
-                  [c["audio"] for c in neg if not held(c)])
+    weights = fit([c["audio"] for c in pos if not held(c)] + my_train * MY_WEIGHT,
+                  [c["audio"] for c in neg if not held(c)], talk_train)
     np.savez(tmp, **weights, threshold=np.float32(0.5))
-    clf = Classifier(tmp)
+    models = {"new": Classifier(tmp)}
+    if personal and BUNDLED_MODEL.exists():
+        models["synthetic-only"] = Classifier(BUNDLED_MODEL)  # never saw your voice: a fair baseline
 
-    def peak(audio):  # the highest score while one phrase is spoken in a quiet room
-        buf = augment(np.concatenate([np.zeros(SR, np.float32), audio, np.zeros(SR, np.float32)]), rng, noises, [])
-        win = stream_windows(f, buf, stride=1)
-        return float(clf(win).max()) if len(win) else 0.0
+    def peaks(clf, clips, copies=1):  # the highest score while one phrase is spoken in a quiet room
+        out = []
+        for audio in clips:
+            for _ in range(copies):
+                buf = augment(np.concatenate([np.zeros(SR, np.float32), audio, np.zeros(SR, np.float32)]),
+                              rng, noises, [])
+                win = stream_windows(f, buf, stride=1)
+                out.append(float(clf(win).max()) if len(win) else 0.0)
+        return np.array(out)
 
-    pos_scores = np.array([peak(c["audio"]) for c in pos if held(c) for _ in range(3)])
-    tricky = np.array([peak(c["audio"]) for c in neg if held(c) and c["text"] in CONFUSABLE])
-    normal = np.array([peak(c["audio"]) for c in neg if held(c) and c["text"] in SENTENCES])
-    print(f"\nTest on unseen voices: {len(pos_scores)} 'Hey Mac', {len(tricky)} similar-sounding phrases, "
-          f"{len(normal)} normal sentences")
-    results = []
-    for thr in (0.2, 0.3, 0.5, 0.7, 0.9, 0.95, 0.98):
+    clf = models["new"]
+    pos_scores = peaks(clf, [c["audio"] for c in pos if held(c)], 3)
+    tricky = peaks(clf, [c["audio"] for c in neg if held(c) and c["text"] in CONFUSABLE])
+    normal = peaks(clf, [c["audio"] for c in neg if held(c) and c["text"] in SENTENCES])
+    print(f"\nTest on unseen synthetic voices: {len(pos_scores)} 'Hey Mac', {len(tricky)} similar-sounding "
+          f"phrases, {len(normal)} normal sentences")
+    THRESHOLDS = (0.2, 0.3, 0.5, 0.7, 0.9, 0.95, 0.98)
+    results = {}
+    for thr in THRESHOLDS:
         recall, ft, fn = (pos_scores >= thr).mean(), (tricky >= thr).mean(), (normal >= thr).mean()
-        results.append((thr, recall, ft, fn))
+        results[thr] = [recall, ft, fn]
         print(f"  threshold {thr:.2f}: catches {recall:6.1%} of 'Hey Mac' · fires on {ft:5.1%} of similar phrases, "
               f"{fn:5.1%} of normal sentences")
-    # Whisper double-checks every trigger, so an occasional false trigger is harmless; missing
-    # the user is not. Pick the best trade-off: recall minus the false-trigger rates.
-    thr = max(results, key=lambda r: r[1] - 0.5 * r[2] - 2 * r[3])[0]
+
     if personal:
-        mine = np.array([peak(a) for a in user_pos])
-        print(f"  your own recordings (also in training): {(mine >= thr).mean():.0%} caught at {thr}")
+        minutes = sum(len(t) for t in talk_test) / SR / 60
+        print(f"\nTest on YOUR voice, recordings it didn't train on: {len(my_test)} 'Hey Mac' takes, "
+              f"{minutes:.1f} min of you talking")
+        for name, m in models.items():
+            mine = peaks(m, my_test, 3)
+            talk_scores = [m(stream_windows(f, t, stride=1)) for t in talk_test if len(t) > SR * 2]
+            print(f"  {name} model:")
+            for thr in THRESHOLDS:
+                fa = sum(count_activations(sc, thr) for sc in talk_scores) / max(minutes, 1e-6)
+                print(f"    threshold {thr:.2f}: catches {(mine >= thr).mean():6.1%} of your 'Hey Mac' · "
+                      f"{fa:4.1f} false triggers per minute of your talking")
+                if name == "new":
+                    results[thr] += [(mine >= thr).mean(), fa]
+
+    # Whisper double-checks every trigger, so an occasional false trigger is harmless; missing
+    # the user is not. Pick the best trade-off, judged mostly on your own voice when we have it.
+    def score(thr):
+        r = results[thr]
+        if personal:
+            return r[3] + 0.3 * r[0] - 0.5 * r[1] - 1.0 * r[2] - 0.3 * r[4]
+        return r[0] - 0.5 * r[1] - 2 * r[2]
+    thr = max(THRESHOLDS, key=score)
+    print(f"\nChosen threshold: {thr}")
     tmp.unlink(missing_ok=True)
 
     # 2) Final model: every voice, including the ones held out above.
     print("\nStep 2/2: training the final model on all voices…")
-    weights = fit([c["audio"] for c in pos] + user_pos * 6, [c["audio"] for c in neg])
+    weights = fit([c["audio"] for c in pos] + user_pos * MY_WEIGHT, [c["audio"] for c in neg], user_talk)
     np.savez(out, **weights, threshold=np.float32(thr))
     print(f"\n✅ Saved {out} (threshold {thr}). Restart the assistant to use it: uv run assistant.py --install")
 
