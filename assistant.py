@@ -43,6 +43,7 @@ WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
 KEEP_ALIVE = os.getenv("ASSISTANT_KEEP_ALIVE", "2h")  # how long Ollama keeps the model in memory
 FOLLOW_UP_SECONDS = float(os.getenv("ASSISTANT_FOLLOW_UP", "6"))
 DEBUG = os.getenv("ASSISTANT_DEBUG") == "1"
+PAUSE_FILE = Path.home() / ".config/mac-assistant/paused"
 STRONG_WAKE = 0.97  # a wake score this high is trusted even if Whisper misspells "Hey Mac"  # print speech heard without the wake word
 
 
@@ -345,7 +346,7 @@ class Assistant:
         Returns the command after the wake phrase ("" if there was none), or None for a false alarm.
         """
         wake_audio, score = self.listener.wait_for_wake(self.detector)
-        if self.hud.paused:
+        if self.hud.paused or PAUSE_FILE.exists():  # paused from the menu, or while training the wake word
             return None
         self.hud.listening()
         audio = np.concatenate([wake_audio, self.listener.continue_speech()])
@@ -364,7 +365,7 @@ class Assistant:
     def _wait_whisper(self) -> str | None:
         """Fallback without a trained model: transcribe speech and look for "Hey Mac"."""
         audio = self.listener.next_utterance()
-        if self.hud.paused:
+        if self.hud.paused or PAUSE_FILE.exists():
             return None
         text = self.listener.transcribe(audio)
         woke, command = split_wake(text)

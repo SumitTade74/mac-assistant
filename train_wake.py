@@ -11,7 +11,9 @@ The bundled model goes to models/hey_mac.npz; a model that includes your recordi
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+import re
 import random
 import subprocess
 import sys
@@ -31,6 +33,8 @@ CLIP = int(3.0 * SR)  # training buffer length
 CACHE = Path.home() / ".cache/mac-assistant/wakeword"
 USER_DIR = Path.home() / ".config/mac-assistant/wakeword_recordings"
 MAX_FALSE_PER_HOUR = 4.0
+WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
+PAUSE_FILE = Path.home() / ".config/mac-assistant/paused"  # the assistant ignores "Hey Mac" while this exists
 
 KOKORO_VOICES = [
     "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole", "af_nova",
@@ -178,6 +182,49 @@ def synthesize(rng: random.Random) -> tuple[list[dict], list[dict]]:
 
 # ---------- your own voice ----------
 
+WAKE_WORDS = re.compile(r"^(hey|hi|hay|okay|ok|a)$", re.I)
+MAC_WORDS = re.compile(r"^(mac|max|mack|macs|mac's|mach|mag)$", re.I)
+
+
+def check_take(audio: np.ndarray) -> tuple[np.ndarray | None, str]:
+    """Keep only a clean "Hey Mac": Whisper must hear it, and the clip is cut to exactly the phrase.
+
+    Returns (cropped audio, "") or (None, reason).
+    """
+    import mlx_whisper
+
+    peak = float(np.abs(audio).max()) if audio.size else 0.0
+    if peak < 0.015:
+        return None, "too quiet (speak a little louder or closer)"
+    loud = audio * (0.5 / peak)
+    result = mlx_whisper.transcribe(loud, path_or_hf_repo=WHISPER, language="en", word_timestamps=True,
+                                    condition_on_previous_text=False, verbose=None)
+    words = [w for seg in result.get("segments", []) for w in seg.get("words", [])]
+    clean = [re.sub(r"[^\w']", "", w["word"]) for w in words]
+    for i in range(len(words) - 1):
+        if WAKE_WORDS.match(clean[i]) and MAC_WORDS.match(clean[i + 1]):
+            start = max(0, int((words[i]["start"] - 0.15) * SR))
+            end = min(len(audio), int((words[i + 1]["end"] + 0.2) * SR))
+            if len(words) > 2 + (i > 0):
+                extra = " ".join(c for j, c in enumerate(clean) if j not in (i, i + 1))
+                if len(extra.split()) > 2:  # other speech in the take (e.g. the assistant answering)
+                    return None, f"other speech in the recording (“{extra[:40]}”)"
+            return audio[start:end], ""
+    heard = result.get("text", "").strip()
+    return None, f"didn't hear “Hey Mac” (heard “{heard[:40]}”)" if heard else "didn't hear anything"
+
+
+@contextlib.contextmanager
+def assistant_paused():
+    """Stop a running assistant from answering "Hey Mac" into the recordings."""
+    PAUSE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PAUSE_FILE.touch()
+    try:
+        yield
+    finally:
+        PAUSE_FILE.unlink(missing_ok=True)
+
+
 def record_user() -> None:
     import sounddevice as sd
     import soundfile as sf
@@ -185,35 +232,48 @@ def record_user() -> None:
     USER_DIR.mkdir(parents=True, exist_ok=True)
     (USER_DIR / "pos").mkdir(exist_ok=True)
     (USER_DIR / "neg").mkdir(exist_ok=True)
-    print("\nWe'll record your voice. Speak at your normal distance from the Mac.\n")
-    n = 20
-    for i in range(n):
-        input(f"[{i + 1}/{n}] Press Enter, then say “Hey Mac” once (vary tone and speed a little)…")
-        a = sd.rec(int(2.2 * SR), samplerate=SR, channels=1, dtype="float32")
+    print("\nWe'll record your voice. Speak at your normal distance from the Mac.")
+    print("(A running Mac assistant is paused while recording.)\n")
+    with assistant_paused():
+        n, good = 20, 0
+        while good < n:
+            input(f"[{good + 1}/{n}] Press Enter, then say “Hey Mac” once (vary tone and speed a little)…")
+            a = sd.rec(int(3.0 * SR), samplerate=SR, channels=1, dtype="float32")
+            sd.wait()
+            clip, problem = check_take(a[:, 0])
+            if clip is None:
+                print(f"   ✗ {problem}. Let's try that one again.")
+                continue
+            sf.write(USER_DIR / f"pos/{int(time.time() * 1000)}.wav", clip, SR)
+            good += 1
+            print("   ✓")
+        input("\nNow press Enter and talk normally for 45 seconds about anything, WITHOUT saying “Hey Mac”…")
+        a = sd.rec(45 * SR, samplerate=SR, channels=1, dtype="float32")
+        for sec in range(45, 0, -5):
+            print(f"   {sec}s left…   ", end="\r", flush=True)
+            time.sleep(5)
         sd.wait()
-        a = trim(a[:, 0])
-        if np.abs(a).max() < 0.003:
-            print("   too quiet, skipped")
-            continue
-        sf.write(USER_DIR / f"pos/{int(time.time() * 1000)}.wav", a, SR)
-    input("\nNow press Enter and talk normally for 45 seconds about anything, WITHOUT saying “Hey Mac”…")
-    a = sd.rec(45 * SR, samplerate=SR, channels=1, dtype="float32")
-    for s in range(45, 0, -5):
-        print(f"   {s}s…", end="\r", flush=True)
-        time.sleep(5)
-    sd.wait()
-    sf.write(USER_DIR / f"neg/{int(time.time())}.wav", a[:, 0], SR)
-    input("\nLast one: press Enter and stay quiet for 15 seconds (room noise)…")
-    a = sd.rec(15 * SR, samplerate=SR, channels=1, dtype="float32")
-    sd.wait()
-    sf.write(USER_DIR / f"neg/noise_{int(time.time())}.wav", a[:, 0], SR)
+        sf.write(USER_DIR / f"neg/{int(time.time())}.wav", a[:, 0], SR)
+        input("\nLast one: press Enter and stay quiet for 15 seconds (room noise)…")
+        a = sd.rec(15 * SR, samplerate=SR, channels=1, dtype="float32")
+        sd.wait()
+        sf.write(USER_DIR / f"neg/noise_{int(time.time())}.wav", a[:, 0], SR)
     print("Saved. Training now.\n")
 
 
 def load_user() -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Your recordings. "Hey Mac" takes are re-checked, so old bad takes are skipped, not learned."""
     import soundfile as sf
 
-    pos = [sf.read(p, dtype="float32")[0] for p in sorted((USER_DIR / "pos").glob("*.wav"))]
+    pos, skipped = [], 0
+    for p in sorted((USER_DIR / "pos").glob("*.wav")):
+        clip, _ = check_take(sf.read(p, dtype="float32")[0])
+        if clip is None:
+            skipped += 1
+        else:
+            pos.append(clip)
+    if skipped:
+        print(f"Skipping {skipped} of your “Hey Mac” takes that were silent, unclear or had other speech.")
     neg = [sf.read(p, dtype="float32")[0] for p in sorted((USER_DIR / "neg").glob("*.wav"))]
     return pos, neg
 
