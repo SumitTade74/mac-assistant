@@ -74,8 +74,30 @@ macOS asks the first time: **Microphone** (for your terminal app), **Reminders**
 - `wakeword.py`, `train_wake.py`: the dedicated "Hey Mac" model and its training
 - `hud.py`: overlay and menu bar icon
 - `voice.py`: Kokoro speech, sentence by sentence
+- `robot_server.py`, `robot_client.py`: Buddy, the brain for an ESP32 robot, and a test client
 
 ## Roadmap
 - [ ] Screen reading: `screencapture` + vision model
 - [ ] Memory over notes with `nomic-embed-text`
 - [ ] Start at login (LaunchAgent)
+
+## Buddy: brain for an ESP32 desk robot
+`robot_server.py` turns this Mac into the brain of a small robot friend (ESP32-S3 with mic, speaker and OLED eyes) over local Wi-Fi. It reuses the same Whisper, Ollama and Kokoro pipeline, with a friendly "Buddy" personality instead of the Mac-control tools. The robot can't open apps or read email.
+
+```bash
+uv run robot_server.py      # prints ws://<mac-ip>:8765 and the robot's token
+uv run robot_client.py      # talk to it from the Mac (stands in for the ESP32): Enter to talk, or type
+```
+- **Speed:** replies start about 1 s after a typed message and 2–3 s after a spoken one, sentence by sentence.
+- **Emotions:** every reply comes with an emotion for the eyes: `happy`, `sad`, `surprised`, `thinking`, `sleepy`, `angry`, `love` or `neutral`.
+- **Memory:** after each chat, lasting facts ("has a sister named Priya", "favourite food is pav bhaji", achievements with dates) are extracted and saved with recent conversation history in `~/.config/mac-assistant/buddy.db`. Say "forget that I like cricket" to remove facts.
+- **Token:** the robot must send a token, stored in `~/.config/mac-assistant/buddy_token`, so other devices on the Wi-Fi can't use it.
+- **Mac must be on:** the Mac has to stay awake and on the same Wi-Fi as the robot.
+
+The WebSocket protocol (JSON control messages plus 16 kHz 16-bit mono PCM audio) is documented at the top of `robot_server.py`.
+
+| Var | Default |
+|---|---|
+| `BUDDY_PORT` | `8765` |
+| `BUDDY_MODEL` | same as `ASSISTANT_MODEL` |
+| `BUDDY_DB` | `~/.config/mac-assistant/buddy.db` |

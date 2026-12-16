@@ -49,6 +49,28 @@ def split_wake(text: str) -> tuple[bool, str]:
     return True, text[m.end():].strip(" ,.!?")
 
 
+def transcribe(audio: np.ndarray, whisper_repo: str) -> str:
+    """Speech to text with Whisper. Returns "" for silence, noise or Whisper's usual phantom phrases."""
+    import mlx_whisper
+
+    if audio.size < SAMPLE_RATE * 0.3:
+        return ""
+    peak = float(np.abs(audio).max())
+    if 0.001 < peak < 0.5:  # quiet microphones: bring speech up to a level Whisper likes
+        audio = audio * (0.5 / peak)
+    result = mlx_whisper.transcribe(
+        audio, path_or_hf_repo=whisper_repo, language="en",
+        condition_on_previous_text=False, verbose=None,
+    )
+    segments = result.get("segments", [])
+    if segments and all(s.get("no_speech_prob", 0) > 0.6 for s in segments):
+        return ""
+    text = result["text"].strip()
+    if text.lower().strip(" .!?,") in HALLUCINATIONS:
+        return ""
+    return text
+
+
 class Listener:
     def __init__(self, whisper_repo: str, on_level=None):
         self.whisper_repo = whisper_repo
@@ -179,24 +201,7 @@ class Listener:
     # ----- speech-to-text -----
 
     def transcribe(self, audio: np.ndarray) -> str:
-        import mlx_whisper
-
-        if audio.size < SAMPLE_RATE * 0.3:
-            return ""
-        peak = float(np.abs(audio).max())
-        if 0.001 < peak < 0.5:  # the MacBook mic is quiet; bring speech up to a level Whisper likes
-            audio = audio * (0.5 / peak)
-        result = mlx_whisper.transcribe(
-            audio, path_or_hf_repo=self.whisper_repo, language="en",
-            condition_on_previous_text=False, verbose=None,
-        )
-        segments = result.get("segments", [])
-        if segments and all(s.get("no_speech_prob", 0) > 0.6 for s in segments):
-            return ""
-        text = result["text"].strip()
-        if text.lower().strip(" .!?,") in HALLUCINATIONS:
-            return ""
-        return text
+        return transcribe(audio, self.whisper_repo)
 
     def warm_up(self) -> None:
         """Load the Whisper weights now so the first "Hey Mac" answers quickly."""

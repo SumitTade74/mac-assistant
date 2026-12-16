@@ -54,12 +54,13 @@ class Voice:
                 from mlx_audio.tts.utils import load_model
 
                 self.model = load_model(KOKORO_REPO)
-                self._synth("Ready.")
+                self.synth("Ready.")
         except Exception as e:  # missing package, no network on first run, ...
             print(f"(natural voice unavailable, using macOS say: {e})")
             self.model = None
 
-    def _synth(self, text: str) -> np.ndarray:
+    def synth(self, text: str) -> np.ndarray:
+        """Text to 24 kHz float32 audio (needs load() first)."""
         chunks = [
             np.asarray(r.audio, dtype=np.float32).flatten()
             for r in self.model.generate(text=text, voice=KOKORO_VOICE, speed=SPEED, lang_code=KOKORO_VOICE[0])
@@ -89,7 +90,7 @@ class Voice:
             self._play_q.put(sentence)
             return
         try:
-            self._play_q.put(self._synth(sentence))
+            self._play_q.put(self.synth(sentence))
         except Exception as e:
             print(f"(voice error, using say: {e})")
             self._play_q.put(sentence)
