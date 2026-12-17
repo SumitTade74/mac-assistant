@@ -76,6 +76,7 @@ macOS asks the first time: **Microphone** (for your terminal app), **Reminders**
 - `voice.py`: Kokoro speech, sentence by sentence
 - `robot_server.py`, `robot_client.py`: Buddy, the brain for an ESP32 robot, and a test client
 - `robot_firmware/`: PlatformIO project for the robot's ESP32 (face test so far)
+- `robot_enclosure/`: Mickey, the robot's 3D-printable body (see its README)
 
 ## Roadmap
 - [ ] Screen reading: `screencapture` + vision model
@@ -88,6 +89,7 @@ macOS asks the first time: **Microphone** (for your terminal app), **Reminders**
 ```bash
 uv run robot_server.py      # prints ws://<mac-ip>:8765 and the robot's token
 uv run robot_client.py      # talk to it from the Mac (stands in for the ESP32): Enter to talk, or type
+uv run robot_client.py --face   # same, and show Buddy's emotions on the ESP32 face over USB
 ```
 - **Speed:** replies start about 1 s after a typed message and 2–3 s after a spoken one, sentence by sentence.
 - **Emotions:** every reply comes with an emotion for the eyes: `happy`, `sad`, `surprised`, `thinking`, `sleepy`, `angry`, `love` or `neutral`.

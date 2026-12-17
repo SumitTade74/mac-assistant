@@ -46,7 +46,8 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 from listener import transcribe  # noqa: E402
 from voice import Voice, clean, split_sentences  # noqa: E402
 
-MODEL = os.getenv("BUDDY_MODEL", os.getenv("ASSISTANT_MODEL", "qwen3:4b-instruct-2507-q4_K_M"))
+MODEL = os.getenv("BUDDY_MODEL", "qwen3:8b")
+HOME_CITY = os.getenv("BUDDY_CITY", "")  # used for weather when the user doesn't name a place
 WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
 PORT = int(os.getenv("BUDDY_PORT", "8765"))
 CONFIG = Path.home() / ".config/mac-assistant"
@@ -80,6 +81,107 @@ def load_token() -> str:
         TOKEN_PATH.write_text(secrets.token_urlsafe(12))
         TOKEN_PATH.chmod(0o600)
     return TOKEN_PATH.read_text().strip()
+
+
+# ---------- looking things up ----------
+
+WEATHER = {0: "clear sky", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "fog",
+           51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "freezing drizzle", 57: "freezing drizzle",
+           61: "light rain", 63: "rain", 65: "heavy rain", 66: "freezing rain", 67: "freezing rain",
+           71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains", 80: "rain showers",
+           81: "rain showers", 82: "heavy rain showers", 85: "snow showers", 86: "heavy snow showers",
+           95: "thunderstorms", 96: "thunderstorms with hail", 99: "thunderstorms with hail"}
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def web_search(query: str) -> str:
+    """Search the internet. Use it for news, sports results, prices, people, events, and anything recent
+    or that you're not sure about.
+
+    Args:
+        query: What to search for, e.g. "Bayern Munich result yesterday"
+    """
+    from ddgs import DDGS
+
+    results = []
+    for kind in ("text", "news"):  # text search sometimes comes back empty; news is the fallback
+        try:
+            results = getattr(DDGS(timeout=8), kind)(query, max_results=5)
+        except Exception:
+            continue
+        if results:
+            break
+    if not results:
+        return "Search found nothing. Tell the user you couldn't look it up right now."
+    lines = [f"- {r.get('title', '')}: {r.get('body', '')}" for r in results]
+    return f"Search results for \"{query}\" (today is {datetime.date.today():%d %B %Y}):\n" + "\n".join(lines)[:1800]
+
+
+def get_weather(place: str = "", day: str = "today") -> str:
+    """Get the weather now or the forecast for the next 7 days.
+
+    Args:
+        place: City name, e.g. "Berlin". Leave empty for the user's home city.
+        day: "today", "tomorrow", or a weekday like "saturday"
+    """
+    import httpx
+
+    place = place.strip() or HOME_CITY
+    if not place:
+        return "No city given and no home city set. Ask the user which city."
+    try:
+        geo = httpx.get("https://geocoding-api.open-meteo.com/v1/search",
+                        params={"name": place, "count": 1}, timeout=8).json().get("results")
+        if not geo:
+            return f"Couldn't find a place called {place}."
+        g = geo[0]
+        w = httpx.get("https://api.open-meteo.com/v1/forecast", timeout=8, params={
+            "latitude": g["latitude"], "longitude": g["longitude"], "timezone": "auto", "forecast_days": 7,
+            "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"}).json()
+    except Exception as e:
+        return f"Weather lookup failed ({e})."
+    name = f"{g['name']}, {g.get('country', '')}".strip(", ")
+    daily = w["daily"]
+    day = day.strip().lower()
+    today = datetime.date.fromisoformat(daily["time"][0])
+    if day in ("", "today", "now"):
+        i = 0
+    elif day == "tomorrow":
+        i = 1
+    elif day in DAYS:
+        i = (DAYS.index(day) - today.weekday()) % 7
+    else:
+        i = 0
+    out = []
+    if i == 0:
+        c = w["current"]
+        out.append(f"Now in {name}: {WEATHER.get(c['weather_code'], 'unknown')}, {c['temperature_2m']:.0f}°C "
+                   f"(feels like {c['apparent_temperature']:.0f}°C), wind {c['wind_speed_10m']:.0f} km/h.")
+    date = datetime.date.fromisoformat(daily["time"][i])
+    out.append(f"{'Today' if i == 0 else date.strftime('%A %d %B')} in {name}: "
+               f"{WEATHER.get(daily['weather_code'][i], 'unknown')}, {daily['temperature_2m_min'][i]:.0f} to "
+               f"{daily['temperature_2m_max'][i]:.0f}°C, {daily['precipitation_probability_max'][i] or 0}% chance of rain.")
+    return " ".join(out)
+
+
+_thinks: bool | None = None
+
+
+def llm_options(**extra) -> dict:
+    """Arguments for every ollama.chat call. Thinking models (like qwen3:8b) get think=False:
+    a spoken reply can't wait for a long hidden reasoning pass."""
+    global _thinks
+    if _thinks is None:
+        try:
+            _thinks = "thinking" in (ollama.show(MODEL).capabilities or [])
+        except Exception:
+            _thinks = False
+    # Same num_ctx on every call: a different value would make Ollama reload the model.
+    args = {"model": MODEL, "keep_alive": "2h", "options": {"num_ctx": 8192, **extra}}
+    if _thinks:
+        args["think"] = False
+    return args
 
 
 # ---------- memory ----------
@@ -148,7 +250,7 @@ class Buddy:
             """Get the current local date and time."""
             return datetime.datetime.now().strftime("It's %H:%M on %A, %d %B.")
 
-        self.tools = [forget, get_time]
+        self.tools = [forget, get_time, web_search, get_weather]
         self.tool_map = {f.__name__: f for f in self.tools}
 
     def load(self) -> None:
@@ -157,8 +259,7 @@ class Buddy:
         self.voice.load()
         if self.voice.model is None:
             raise SystemExit("Kokoro voice is needed for the robot; check the mlx-audio install.")
-        ollama.chat(model=MODEL, messages=self.messages("hi"), tools=self.tools, keep_alive="2h",
-                    options={"num_ctx": 8192})
+        ollama.chat(messages=self.messages("hi"), tools=self.tools, **llm_options())
 
     def system_prompt(self) -> str:
         # Kept identical between turns so Ollama can reuse its cache of it; the changing parts
@@ -173,7 +274,10 @@ class Buddy:
             "[happy] Hey, good to see you! "
             "Only mention things the user actually told you; never invent shared memories or past events. "
             "Facts about the user are saved automatically; never say that you are saving, noting or "
-            "remembering something. You can't do things on the computer; you are here to chat."
+            "remembering something. You can't do things on the computer; you are here to chat. "
+            "You can look things up: call web_search for news, sports, prices, people and anything recent or "
+            "that you aren't sure about, and get_weather for the weather; never guess those. Answer from what "
+            "you found in a sentence or two, without URLs or naming websites."
         )
 
     def context(self) -> str:
@@ -202,8 +306,7 @@ class Buddy:
 
         for _ in range(4):  # tool rounds
             content, calls, pending = "", [], ""
-            for chunk in ollama.chat(model=MODEL, messages=messages, tools=self.tools, stream=True,
-                                     keep_alive="2h", options={"num_ctx": 8192}):
+            for chunk in ollama.chat(messages=messages, tools=self.tools, stream=True, **llm_options()):
                 if cancel.is_set():
                     break
                 msg = chunk.message
@@ -273,9 +376,8 @@ class Buddy:
             f"Already known:\n{known}\n\nMessage: {text}"
         )
         try:
-            # Same num_ctx as the chat calls: a different value would make Ollama reload the model.
-            r = ollama.chat(model=MODEL, messages=[{"role": "user", "content": prompt}], format=FACTS_FORMAT,
-                            keep_alive="2h", options={"num_ctx": 8192, "temperature": 0})
+            r = ollama.chat(messages=[{"role": "user", "content": prompt}], format=FACTS_FORMAT,
+                            **llm_options(temperature=0))
             facts = json.loads(r.message.content).get("facts", [])
         except Exception as e:
             print(f"  (memory skipped: {e})")

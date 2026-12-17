@@ -16,6 +16,8 @@ dependencies = [
     "en-core-web-sm",
     "openwakeword>=0.6.0",
     "websockets>=17.4",
+    "pyserial>=3.5",
+    "ddgs>=9.16.1",
 ]
 
 [tool.uv.sources]

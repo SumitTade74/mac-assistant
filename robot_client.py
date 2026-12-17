@@ -5,12 +5,15 @@
   uv run robot_client.py --wav clip.wav   send a recording (16 kHz mono works best)
   --url ws://192.168.1.20:8765            server address (default: this Mac)
   --mute                                  don't play the replies
+  --face [PORT]                           show Buddy's emotions on the ESP32 face over USB
+                                          (finds the board by itself if PORT is left out)
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import glob
 import json
 import queue
 import threading
@@ -23,6 +26,32 @@ from robot_server import PORT, RATE, load_token
 
 FACES = {"happy": "😊", "sad": "😢", "surprised": "😮", "thinking": "🤔", "sleepy": "😴",
          "angry": "😠", "love": "🥰", "neutral": "🙂"}
+
+
+class Face:
+    """The ESP32 face over USB. The firmware switches emotion when it reads a
+    line like "happy". Without a board this does nothing."""
+
+    def __init__(self, port: str | None):
+        self.serial = None
+        if port is None:
+            return
+        if port == "auto":
+            found = sorted(glob.glob("/dev/cu.usbserial*") + glob.glob("/dev/cu.usbmodem*"))
+            if not found:
+                print("  ⚠️ no ESP32 found on USB, running without the face")
+                return
+            port = found[0]
+        import serial
+
+        self.serial = serial.Serial(port, 115200, timeout=0)
+        time.sleep(2.5)  # opening the port resets the board; wait for it to boot
+        self.serial.reset_input_buffer()
+        print(f"  face: ESP32 on {port}")
+
+    def show(self, emotion: str) -> None:
+        if self.serial:
+            self.serial.write(f"{emotion}\n".encode())
 
 
 class Speaker:
@@ -46,7 +75,7 @@ class Speaker:
         self.q.join()
 
 
-async def receive_reply(ws, speaker: Speaker, t0: float) -> None:
+async def receive_reply(ws, speaker: Speaker, t0: float, face: Face) -> None:
     """Print events and play audio until the server says the reply is done."""
     first = True
     while True:
@@ -57,6 +86,7 @@ async def receive_reply(ws, speaker: Speaker, t0: float) -> None:
             print(f"  heard: “{data['text']}”" if data["text"] else "  (didn't catch that)")
         elif kind == "emotion":
             print(f"  face: {FACES.get(data['value'], '🙂')} {data['value']}")
+            face.show(data["value"])
         elif kind == "say":
             pcm, need = bytearray(), data["bytes"]
             while len(pcm) < need:
@@ -107,8 +137,10 @@ async def main() -> None:
     ap.add_argument("--text")
     ap.add_argument("--wav")
     ap.add_argument("--mute", action="store_true")
+    ap.add_argument("--face", nargs="?", const="auto", default=None)
     args = ap.parse_args()
     speaker = Speaker(args.mute)
+    face = Face(args.face)
 
     async with websockets.connect(args.url, max_size=2**22) as ws:
         await ws.send(json.dumps({"type": "hello", "token": args.token or load_token()}))
@@ -117,12 +149,13 @@ async def main() -> None:
 
         if args.text or args.wav:
             t0 = time.time()
+            face.show("thinking")
             if args.text:
                 print(f"🧑 {args.text}")
                 await ws.send(json.dumps({"type": "text", "text": args.text}))
             else:
                 await send_audio(ws, load_wav(args.wav))
-            await receive_reply(ws, speaker, t0)
+            await receive_reply(ws, speaker, t0, face)
             speaker.wait()
             return
 
@@ -131,12 +164,15 @@ async def main() -> None:
             typed = (await asyncio.to_thread(input, "› ")).strip()
             if typed:
                 t0 = time.time()
+                face.show("thinking")
                 await ws.send(json.dumps({"type": "text", "text": typed}))
             else:
+                face.show("neutral")  # listening
                 pcm = await asyncio.to_thread(record_until_enter)
                 t0 = time.time()
+                face.show("thinking")
                 await send_audio(ws, pcm)
-            await receive_reply(ws, speaker, t0)
+            await receive_reply(ws, speaker, t0, face)
             await asyncio.to_thread(speaker.wait)
 
 
