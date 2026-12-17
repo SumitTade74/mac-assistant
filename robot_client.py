@@ -5,7 +5,7 @@
   uv run robot_client.py --wav clip.wav   send a recording (16 kHz mono works best)
   --url ws://192.168.1.20:8765            server address (default: this Mac)
   --mute                                  don't play the replies
-  --face [PORT]                           show Buddy's emotions on the ESP32 face over USB
+  --face [PORT]                           show Mickey's face on the ESP32 face over USB
                                           (finds the board by itself if PORT is left out)
 """
 
@@ -22,6 +22,7 @@ import time
 import numpy as np
 import sounddevice as sd
 
+from mickey_sounds import sound
 from robot_server import PORT, RATE, load_token
 
 FACES = {"happy": "😊", "sad": "😢", "surprised": "😮", "thinking": "🤔", "sleepy": "😴",
@@ -29,11 +30,14 @@ FACES = {"happy": "😊", "sad": "😢", "surprised": "😮", "thinking": "🤔"
 
 
 class Face:
-    """The ESP32 face over USB. The firmware switches emotion when it reads a
-    line like "happy". Without a board this does nothing."""
+    """The ESP32 face over USB. The firmware switches mood when it reads a
+    line like "happy", and reports every change ("mood: happy"), also when you
+    tap the screen; on_mood hears those. Without a board this does nothing."""
 
     def __init__(self, port: str | None):
         self.serial = None
+        self.on_mood = None
+        self.quiet_next = ""  # status moods (listening, thinking) make no sound
         if port is None:
             return
         if port == "auto":
@@ -48,28 +52,52 @@ class Face:
         time.sleep(2.5)  # opening the port resets the board; wait for it to boot
         self.serial.reset_input_buffer()
         print(f"  face: ESP32 on {port}")
+        threading.Thread(target=self._read, daemon=True).start()
 
-    def show(self, emotion: str) -> None:
+    def show(self, emotion: str, quiet: bool = False) -> None:
         if self.serial:
+            if quiet:
+                self.quiet_next = {"neutral": "idle", "thinking": "confused"}.get(emotion, emotion)
             self.serial.write(f"{emotion}\n".encode())
+
+    def _read(self):
+        last = ""
+        while True:
+            line = self.serial.readline().decode(errors="ignore").strip()
+            if not line:
+                time.sleep(0.02)
+                continue
+            if line.startswith("mood: "):
+                mood = line[6:]
+                if mood == self.quiet_next:
+                    self.quiet_next = ""
+                elif mood != last and self.on_mood:
+                    self.on_mood(mood)
+                last = mood
 
 
 class Speaker:
-    def __init__(self, mute: bool):
+    def __init__(self, mute: bool, face: "Face"):
         self.mute = mute
+        self.face = face  # moves Mickey's mouth while a reply plays
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         while True:
-            pcm = self.q.get()
-            if not self.mute:
+            pcm, talk = self.q.get()
+            if not self.mute and pcm:
+                if talk:
+                    self.face.show("talk")
                 sd.play(np.frombuffer(pcm, "<i2").astype(np.float32) / 32768, RATE)
                 sd.wait()
+                if talk and self.q.empty():
+                    self.face.show("quiet")
             self.q.task_done()
 
-    def play(self, pcm: bytes):
-        self.q.put(pcm)
+    def play(self, pcm: bytes, talk: bool = True):
+        """Queue audio; talk=True moves Mickey's mouth while it plays."""
+        self.q.put((pcm, talk))
 
     def wait(self):
         self.q.join()
@@ -139,8 +167,9 @@ async def main() -> None:
     ap.add_argument("--mute", action="store_true")
     ap.add_argument("--face", nargs="?", const="auto", default=None)
     args = ap.parse_args()
-    speaker = Speaker(args.mute)
     face = Face(args.face)
+    speaker = Speaker(args.mute, face)
+    face.on_mood = lambda mood: speaker.play(sound(mood), talk=False)  # a chirp for each reaction
 
     async with websockets.connect(args.url, max_size=2**22) as ws:
         await ws.send(json.dumps({"type": "hello", "token": args.token or load_token()}))
@@ -149,7 +178,7 @@ async def main() -> None:
 
         if args.text or args.wav:
             t0 = time.time()
-            face.show("thinking")
+            face.show("thinking", quiet=True)
             if args.text:
                 print(f"🧑 {args.text}")
                 await ws.send(json.dumps({"type": "text", "text": args.text}))
@@ -164,13 +193,13 @@ async def main() -> None:
             typed = (await asyncio.to_thread(input, "› ")).strip()
             if typed:
                 t0 = time.time()
-                face.show("thinking")
+                face.show("thinking", quiet=True)
                 await ws.send(json.dumps({"type": "text", "text": typed}))
             else:
-                face.show("neutral")  # listening
+                face.show("neutral", quiet=True)  # listening
                 pcm = await asyncio.to_thread(record_until_enter)
                 t0 = time.time()
-                face.show("thinking")
+                face.show("thinking", quiet=True)
                 await send_audio(ws, pcm)
             await receive_reply(ws, speaker, t0, face)
             await asyncio.to_thread(speaker.wait)

@@ -265,7 +265,7 @@ class Buddy:
         # Kept identical between turns so Ollama can reuse its cache of it; the changing parts
         # (facts, today's date) go in a second message right after it.
         return (
-            f"You are Buddy, a small desk robot and {self.name}'s everyday friend. "
+            f"You are Mickey, a small desk robot and {self.name}'s everyday friend. "
             "You talk like a close, warm, slightly playful friend: casual, curious and kind, never formal "
             "or robotic. Keep replies short, usually one to three sentences, because they are spoken aloud; "
             "sometimes ask a friendly follow-up question. No markdown, lists, emojis or URLs. "
@@ -418,7 +418,7 @@ class Server:
             await ws.close(4001, "bad token")
             return
         print(f"🤖 robot connected from {peer}")
-        await ws.send(json.dumps({"type": "ready", "name": "Buddy", "sample_rate": RATE}))
+        await ws.send(json.dumps({"type": "ready", "name": "Mickey", "sample_rate": RATE}))
 
         audio = bytearray()
         recording = False
