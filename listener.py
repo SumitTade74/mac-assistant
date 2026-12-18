@@ -32,7 +32,12 @@ def load_vad():
         return load_silero_vad()
 
 # Whisper writes "Hey Mac" many ways: "Hey, Mac.", "Hey Max", "Hi Mac", "Okay Mac"...
-WAKE = re.compile(r"\b(?:hey|hi|hay|heh|okay|ok)\W{0,3}\s*(?:mac|max|mack|macs|mac's|mach|mag)\b[\s,.!?]*", re.I)
+NAMES = {
+    "mac": r"(?:mac|max|mack|macs|mac's|mach|mag)",
+    "mickey": r"(?:mickey|micky|mikey|mickie|micki|miki|mickey's|mickeys|mikki)",
+}
+WAKES = {w: re.compile(r"\b(?:hey|hi|hay|heh|okay|ok)\W{0,3}\s*" + n + r"\b[\s,.!?]*", re.I) for w, n in NAMES.items()}
+WAKE = WAKES["mac"]
 
 # Things Whisper "hears" in silence or noise.
 HALLUCINATIONS = {
@@ -41,9 +46,9 @@ HALLUCINATIONS = {
 }
 
 
-def split_wake(text: str) -> tuple[bool, str]:
+def split_wake(text: str, word: str = "mac") -> tuple[bool, str]:
     """Return (woke, command after the wake phrase)."""
-    m = WAKE.search(text)
+    m = WAKES[word].search(text)
     if not m:
         return False, ""
     return True, text[m.end():].strip(" ,.!?")

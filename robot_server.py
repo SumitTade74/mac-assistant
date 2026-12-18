@@ -47,7 +47,17 @@ from listener import transcribe  # noqa: E402
 from voice import Voice, clean, split_sentences  # noqa: E402
 
 MODEL = os.getenv("BUDDY_MODEL", "qwen3:8b")
-HOME_CITY = os.getenv("BUDDY_CITY", "")  # used for weather when the user doesn't name a place
+HOME_CITY_FILE = Path.home() / ".config/mac-assistant/home_city"  # private: never in the repo
+
+
+def home_city() -> str:
+    """Used for weather when the user doesn't name a place: $BUDDY_CITY or ~/.config/mac-assistant/home_city."""
+    if os.getenv("BUDDY_CITY"):
+        return os.environ["BUDDY_CITY"]
+    return HOME_CITY_FILE.read_text().strip() if HOME_CITY_FILE.exists() else ""
+
+
+HOME_CITY = home_city()
 WHISPER = os.getenv("ASSISTANT_WHISPER", "mlx-community/whisper-small-mlx")
 PORT = int(os.getenv("BUDDY_PORT", "8765"))
 CONFIG = Path.home() / ".config/mac-assistant"
@@ -84,6 +94,38 @@ def load_token() -> str:
 
 
 # ---------- looking things up ----------
+
+LOOK = Path.home() / ".cache/mac-assistant/look"  # built from look.swift
+WEATHER_ASK = re.compile(r"\b(weather|temperature|forecast|rain(?:ing|y)?|snow(?:ing)?|umbrella|"
+                         r"how (?:hot|cold|warm) is it|is it (?:hot|cold|warm|sunny))\b", re.I)
+WEATHER_PLACE = re.compile(r"\b(?:in|for|at)\s+([A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)?)")
+WEATHER_DAY = re.compile(r"\b(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", re.I)
+# "what do you see", "can you see me", "look at this", "what am I holding": the camera is used only then
+LOOK_ASK = re.compile(r"\b(what (?:do|can) you see|can you see|do you see|look at (?:me|this|that)|"
+                      r"take a look|have a look|what am i (?:holding|wearing|showing)|how do i look)\b", re.I)
+
+
+def look_with_camera() -> str:
+    """Take one photo with the Mac's camera and list what is in it. Only use it when the user asks
+    you to look, e.g. "what do you see?", "can you see me?", "what am I holding?".
+    """
+    if not LOOK.exists():
+        return "The camera helper isn't built. Tell the user to run: swiftc -O look.swift -o ~/.cache/mac-assistant/look"
+    print("  📷 one photo, looked at in memory, not saved")
+    try:
+        r = json.loads(subprocess.run([str(LOOK)], capture_output=True, text=True, timeout=20).stdout)
+    except Exception as e:
+        return f"The camera didn't work ({e})."
+    if "error" in r:
+        return f"The camera didn't work: {r['error']}."
+    parts = [f"{r['people']} person(s) and {r['faces']} face(s) visible"]
+    if r["things"]:
+        parts.append("the image looks like: " + ", ".join(r["things"]))
+    if r["text"]:
+        parts.append("readable text: " + " | ".join(r["text"]))
+    return ("Camera photo: " + "; ".join(parts) + ". These are rough labels from a simple image classifier, "
+            "not a full description: say what you see casually and don't claim details you weren't given.")
+
 
 WEATHER = {0: "clear sky", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "fog",
            51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "freezing drizzle", 57: "freezing drizzle",
@@ -126,7 +168,7 @@ def get_weather(place: str = "", day: str = "today") -> str:
     """
     import httpx
 
-    place = place.strip() or HOME_CITY
+    place = place.strip() or home_city()
     if not place:
         return "No city given and no home city set. Ask the user which city."
     try:
@@ -250,7 +292,7 @@ class Buddy:
             """Get the current local date and time."""
             return datetime.datetime.now().strftime("It's %H:%M on %A, %d %B.")
 
-        self.tools = [forget, get_time, web_search, get_weather]
+        self.tools = [forget, get_time, web_search, get_weather, look_with_camera]
         self.tool_map = {f.__name__: f for f in self.tools}
 
     def load(self) -> None:
@@ -277,7 +319,10 @@ class Buddy:
             "remembering something. You can't do things on the computer; you are here to chat. "
             "You can look things up: call web_search for news, sports, prices, people and anything recent or "
             "that you aren't sure about, and get_weather for the weather; never guess those. Answer from what "
-            "you found in a sentence or two, without URLs or naming websites."
+            "you found in a sentence or two, without URLs or naming websites. "
+            "You have a camera: only when the user asks you to look or what you see, call look_with_camera. "
+            "Never say you'll check, look something up later or be right back: you can't come back. Either "
+            "call a tool now, answer, or ask the user a question."
         )
 
     def context(self) -> str:
@@ -293,6 +338,23 @@ class Buddy:
     def reply(self, text: str, emit, cancel: threading.Event) -> None:
         """Think and speak (runs in the worker thread). emit(kind, payload) sends events out."""
         messages = self.messages(text)
+        if WEATHER_ASK.search(text):  # weather: look it up now instead of hoping the model calls the tool
+            place_m, day_m = WEATHER_PLACE.search(text), WEATHER_DAY.search(text)
+            place = place_m.group(1) if place_m else ""
+            if place or home_city():
+                print(f"  🔧 get_weather({place or 'home'}, {day_m.group(1) if day_m else 'today'})")
+                try:
+                    found = get_weather(place, day_m.group(1).lower() if day_m else "today")
+                except Exception as e:
+                    found = f"The weather lookup failed ({e}); say you couldn't get it right now."
+            else:
+                found = ("You don't know which city the user is in. Ask them which city, in one short "
+                         "question; don't guess and don't say you'll check later.")
+            messages[-1] = {"role": "user", "content": f"{text}\n\n[Weather lookup, just done: {found}]"}
+        if LOOK_ASK.search(text):  # the user asked Mickey to look: don't leave it to the model
+            seen = look_with_camera()
+            messages[-1] = {"role": "user", "content": f"{text}\n\n[You CAN see: you just looked through your "
+                            f"camera. {seen} Answer from this, as what you see right now.]"}
         self.memory.add_message("user", text)
         spoken: list[str] = []
         emotion_sent = False
@@ -513,7 +575,7 @@ class Server:
         ip = subprocess.run(["ipconfig", "getifaddr", "en0"], capture_output=True, text=True).stdout.strip()
         async with websockets.serve(self.handle, "0.0.0.0", PORT, max_size=2**22):
             print(f"\n✅ Buddy is listening on ws://{ip or 'this-mac'}:{PORT}")
-            print(f"   Robot token: {self.token}   (put this in the ESP32 firmware)")
+            print(f"   Robot token: in {TOKEN_PATH} (put it in the ESP32 firmware)")
             print(f"   Memory: {DB_PATH} · knows {len(self.memory.facts())} facts\n")
             await asyncio.Future()
 

@@ -1,4 +1,4 @@
-"""Dedicated "Hey Mac" wake-word detector.
+"""Dedicated wake-word detector: "Hey Mac" for the assistant, "Hey Mickey" for the robot.
 
 openWakeWord's frozen speech-feature model turns audio into 96-number embeddings every 80 ms.
 A small classifier trained by train_wake.py looks at the last 16 embeddings (~1.3 s) and says
@@ -14,15 +14,26 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-BUNDLED_MODEL = HERE / "models/hey_mac.npz"  # trained on synthetic voices, shipped with the repo
-PERSONAL_MODEL = Path.home() / ".config/mac-assistant/hey_mac.npz"  # trained with your own voice
+CONFIG = Path.home() / ".config/mac-assistant"
+WORDS = {"mac": "Hey Mac", "mickey": "Hey Mickey"}  # wake words that can be trained (train_wake.py --word)
+
+
+def bundled_model(word: str = "mac") -> Path:
+    return HERE / f"models/hey_{word}.npz"  # trained on synthetic voices, shipped with the repo
+
+
+def personal_model(word: str = "mac") -> Path:
+    return CONFIG / f"hey_{word}.npz"  # trained with your own voice, never uploaded
+
+
+BUNDLED_MODEL, PERSONAL_MODEL = bundled_model(), personal_model()
 CHUNK = 1280  # 80 ms at 16 kHz: openWakeWord's step
 WINDOW = 16  # embedding frames the classifier sees
 
 
-def model_path() -> Path | None:
-    override = os.getenv("ASSISTANT_WAKE_MODEL")
-    for p in ([Path(override)] if override else []) + [PERSONAL_MODEL, BUNDLED_MODEL]:
+def model_path(word: str = "mac") -> Path | None:
+    override = os.getenv("ASSISTANT_WAKE_MODEL") if word == "mac" else None
+    for p in ([Path(override)] if override else []) + [personal_model(word), bundled_model(word)]:
         if p.exists():
             return p
     return None
@@ -60,10 +71,10 @@ class Classifier:
 
 
 class WakeWordDetector:
-    def __init__(self, path: Path | None = None):
-        path = path or model_path()
+    def __init__(self, path: Path | None = None, word: str = "mac"):
+        path = path or model_path(word)
         if path is None:
-            raise FileNotFoundError("No wake-word model. Train one: uv run train_wake.py")
+            raise FileNotFoundError(f"No {WORDS[word]!r} model. Train one: uv run train_wake.py --word {word}")
         self.path = path
         self.clf = Classifier(path)
         self.threshold = float(os.getenv("ASSISTANT_WAKE_THRESHOLD", self.clf.threshold))

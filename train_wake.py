@@ -1,7 +1,8 @@
-"""Train the "Hey Mac" wake-word classifier.
+"""Train a wake-word classifier: "Hey Mac" (the assistant) or "Hey Mickey" (the robot).
 
   uv run train_wake.py              train from synthetic voices (Kokoro + macOS voices)
   uv run train_wake.py --record     first record your own voice, then train a personal model
+  --word mickey                     the same for "Hey Mickey" (its own model and recordings)
 
 Synthetic clips are cached in ~/.cache/mac-assistant/wakeword, so retraining is quick.
 The bundled model goes to models/hey_mac.npz; a model that includes your recordings goes to
@@ -26,7 +27,7 @@ import numpy as np
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
-from wakeword import BUNDLED_MODEL, PERSONAL_MODEL, WINDOW, Classifier, feature_extractor  # noqa: E402
+from wakeword import WINDOW, WORDS, Classifier, bundled_model, feature_extractor, personal_model  # noqa: E402
 
 SR = 16_000
 CLIP = int(3.0 * SR)  # training buffer length
@@ -100,6 +101,41 @@ SENTENCES = [
 ]
 
 
+MICKEY_POSITIVE = ["Hey Mickey", "Hey Mickey!", "Hey, Mickey.", "Hey Mickey?"]
+MICKEY_CONFUSABLE = [
+    "hey Mikey", "hey Mike", "hey Nicky", "hey Ricky", "hey Vicky", "hey Micah", "hey Michael", "hey Mitch",
+    "hey Missy", "hey Becky", "hey Kiki", "hey Lucky", "hey Nikki", "hey Jackie", "hey Rick", "hey me",
+    "hey Mac", "hey Mia", "hey Minnie", "hey sticky", "hey picky", "hey Mickey's mom", "Mickey", "hey",
+    "my key", "the key", "hey Siri", "hey Google", "okay Google", "hey Alexa", "hey buddy", "hey there",
+    "hey guys", "hey you", "a Mickey", "hey Micky Ward", "hey Nick", "hey Mickel", "hey Mikko", "hey Miguel",
+]
+MICKEY_SENTENCES = [
+    "Mickey is my little desk robot.", "Did Mickey finish charging last night?",
+    "I think Mickey needs a software update.", "Mickey looked happy when I came home.",
+    "Hey, I need the key to the back door.", "My key is somewhere in the kitchen.",
+    "Hey Mike, are you free this evening?", "Nicky is coming over for dinner.",
+]
+LABEL = "Hey Mac"
+CACHE_PREFIX = ""
+
+
+def use_word(word: str) -> None:
+    """Switch every phrase list, path and message to one wake word."""
+    global POSITIVE_TEXTS, CONFUSABLE, SENTENCES, NAME_WORDS, LABEL, USER_DIR, CACHE_PREFIX
+    global BUNDLED_MODEL, PERSONAL_MODEL
+    LABEL = WORDS[word]
+    BUNDLED_MODEL, PERSONAL_MODEL = bundled_model(word), personal_model(word)
+    if word == "mickey":
+        POSITIVE_TEXTS, CONFUSABLE = MICKEY_POSITIVE, MICKEY_CONFUSABLE
+        SENTENCES = SENTENCES + MICKEY_SENTENCES
+        NAME_WORDS = re.compile(r"^(mickey|micky|mikey|mickie|micki|miki|mikki|mickeys|mickey's)$", re.I)
+        USER_DIR = Path.home() / ".config/mac-assistant/wakeword_recordings_mickey"
+        CACHE_PREFIX = "mickey_"
+
+
+BUNDLED_MODEL, PERSONAL_MODEL = bundled_model(), personal_model()
+
+
 # ---------- synthesis ----------
 
 def trim(x: np.ndarray) -> np.ndarray:
@@ -149,7 +185,7 @@ class Synth:
 
 
 def build_set(name: str, jobs: list[tuple[str, str, float]], synth: Synth) -> list[dict]:
-    path = CACHE / f"{name}.npy"
+    path = CACHE / f"{CACHE_PREFIX}{name}.npy"
     if path.exists():
         return list(np.load(path, allow_pickle=True))
     out, t0 = [], time.time()
@@ -175,7 +211,7 @@ def synthesize(rng: random.Random) -> tuple[list[dict], list[dict]]:
     neg_jobs += [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in SENTENCES for v in rng.sample(voices, 5)]
     extra_jobs = [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in CONFUSABLE for v in rng.sample(voices, 12)]
     extra_jobs += [(t, v, rng.choice([0.9, 1.0, 1.15])) for t in SENTENCES for v in rng.sample(voices, 6)]
-    print(f"Synthesizing {len(pos_jobs)} 'Hey Mac' clips and {len(neg_jobs) + len(extra_jobs)} other phrases "
+    print(f"Synthesizing {len(pos_jobs)} '{LABEL}' clips and {len(neg_jobs) + len(extra_jobs)} other phrases "
           "(cached after the first run)…")
     return (build_set("positives", pos_jobs, synth),
             build_set("negatives", neg_jobs, synth) + build_set("negatives_extra", extra_jobs, synth))
@@ -184,7 +220,7 @@ def synthesize(rng: random.Random) -> tuple[list[dict], list[dict]]:
 # ---------- your own voice ----------
 
 WAKE_WORDS = re.compile(r"^(hey|hi|hay|okay|ok|a)$", re.I)
-MAC_WORDS = re.compile(r"^(mac|max|mack|macs|mac's|mach|mag)$", re.I)
+NAME_WORDS = re.compile(r"^(mac|max|mack|macs|mac's|mach|mag)$", re.I)
 
 
 def check_take(audio: np.ndarray) -> tuple[np.ndarray | None, str]:
@@ -203,7 +239,7 @@ def check_take(audio: np.ndarray) -> tuple[np.ndarray | None, str]:
     words = [w for seg in result.get("segments", []) for w in seg.get("words", [])]
     clean = [re.sub(r"[^\w']", "", w["word"]) for w in words]
     for i in range(len(words) - 1):
-        if WAKE_WORDS.match(clean[i]) and MAC_WORDS.match(clean[i + 1]):
+        if WAKE_WORDS.match(clean[i]) and NAME_WORDS.match(clean[i + 1]):
             start = max(0, int((words[i]["start"] - 0.15) * SR))
             end = min(len(audio), int((words[i + 1]["end"] + 0.2) * SR))
             if len(words) > 2 + (i > 0):
@@ -212,7 +248,7 @@ def check_take(audio: np.ndarray) -> tuple[np.ndarray | None, str]:
                     return None, f"other speech in the recording (“{extra[:40]}”)"
             return audio[start:end], ""
     heard = result.get("text", "").strip()
-    return None, f"didn't hear “Hey Mac” (heard “{heard[:40]}”)" if heard else "didn't hear anything"
+    return None, f"didn't hear “{LABEL}” (heard “{heard[:40]}”)" if heard else "didn't hear anything"
 
 
 @contextlib.contextmanager
@@ -238,7 +274,7 @@ def record_user() -> None:
     with assistant_paused():
         n, good = 20, 0
         while good < n:
-            input(f"[{good + 1}/{n}] Press Enter, then say “Hey Mac” once (vary tone and speed a little)…")
+            input(f"[{good + 1}/{n}] Press Enter, then say “{LABEL}” once (vary tone and speed a little)…")
             a = sd.rec(int(3.0 * SR), samplerate=SR, channels=1, dtype="float32")
             sd.wait()
             clip, problem = check_take(a[:, 0])
@@ -248,7 +284,7 @@ def record_user() -> None:
             sf.write(USER_DIR / f"pos/{int(time.time() * 1000)}.wav", clip, SR)
             good += 1
             print("   ✓")
-        input("\nNow press Enter and talk normally for 45 seconds about anything, WITHOUT saying “Hey Mac”…")
+        input(f"\nNow press Enter and talk normally for 45 seconds about anything, WITHOUT saying “{LABEL}”…")
         a = sd.rec(45 * SR, samplerate=SR, channels=1, dtype="float32")
         for sec in range(45, 0, -5):
             print(f"   {sec}s left…   ", end="\r", flush=True)
@@ -274,7 +310,7 @@ def load_user() -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
         else:
             pos.append(clip)
     if skipped:
-        print(f"Skipping {skipped} of your “Hey Mac” takes that were silent, unclear or had other speech.")
+        print(f"Skipping {skipped} of your “{LABEL}” takes that were silent, unclear or had other speech.")
     files = sorted((USER_DIR / "neg").glob("*.wav"))
     talk = [sf.read(p, dtype="float32")[0] for p in files if not p.name.startswith("noise_")]
     noise = [sf.read(p, dtype="float32")[0] for p in files if p.name.startswith("noise_")]
@@ -410,7 +446,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--record", action="store_true", help="record your own voice first (recommended)")
     ap.add_argument("--synthetic-only", action="store_true", help="ignore saved recordings of your voice")
+    ap.add_argument("--word", choices=sorted(WORDS), default="mac", help="which wake word to train")
     args = ap.parse_args()
+    use_word(args.word)
 
     if args.record:
         record_user()
@@ -501,19 +539,19 @@ def main() -> None:
     pos_scores = peaks(clf, [c["audio"] for c in pos if held(c)], 3)
     tricky = peaks(clf, [c["audio"] for c in neg if held(c) and c["text"] in CONFUSABLE])
     normal = peaks(clf, [c["audio"] for c in neg if held(c) and c["text"] in SENTENCES])
-    print(f"\nTest on unseen synthetic voices: {len(pos_scores)} 'Hey Mac', {len(tricky)} similar-sounding "
+    print(f"\nTest on unseen synthetic voices: {len(pos_scores)} '{LABEL}', {len(tricky)} similar-sounding "
           f"phrases, {len(normal)} normal sentences")
     THRESHOLDS = (0.2, 0.3, 0.5, 0.7, 0.9, 0.95, 0.98)
     results = {}
     for thr in THRESHOLDS:
         recall, ft, fn = (pos_scores >= thr).mean(), (tricky >= thr).mean(), (normal >= thr).mean()
         results[thr] = [recall, ft, fn]
-        print(f"  threshold {thr:.2f}: catches {recall:6.1%} of 'Hey Mac' · fires on {ft:5.1%} of similar phrases, "
+        print(f"  threshold {thr:.2f}: catches {recall:6.1%} of '{LABEL}' · fires on {ft:5.1%} of similar phrases, "
               f"{fn:5.1%} of normal sentences")
 
     if personal:
         minutes = sum(len(t) for t in talk_test) / SR / 60
-        print(f"\nTest on YOUR voice, recordings it didn't train on: {len(my_test)} 'Hey Mac' takes, "
+        print(f"\nTest on YOUR voice, recordings it didn't train on: {len(my_test)} '{LABEL}' takes, "
               f"{minutes:.1f} min of you talking")
         for name, m in models.items():
             mine = peaks(m, my_test, 3)
@@ -521,7 +559,7 @@ def main() -> None:
             print(f"  {name} model:")
             for thr in THRESHOLDS:
                 fa = sum(count_activations(sc, thr) for sc in talk_scores) / max(minutes, 1e-6)
-                print(f"    threshold {thr:.2f}: catches {(mine >= thr).mean():6.1%} of your 'Hey Mac' · "
+                print(f"    threshold {thr:.2f}: catches {(mine >= thr).mean():6.1%} of your '{LABEL}' · "
                       f"{fa:4.1f} false triggers per minute of your talking")
                 if name == "new":
                     results[thr] += [(mine >= thr).mean(), fa]
@@ -541,7 +579,7 @@ def main() -> None:
     print("\nStep 2/2: training the final model on all voices…")
     weights = fit([c["audio"] for c in pos] + user_pos * MY_WEIGHT, [c["audio"] for c in neg], user_talk)
     np.savez(out, **weights, threshold=np.float32(thr))
-    print(f"\n✅ Saved {out} (threshold {thr}). Restart the assistant to use it: uv run assistant.py --install")
+    print(f"\n✅ Saved {out} (threshold {thr}). Restart the assistant (or Mickey) to use it.")
 
 
 if __name__ == "__main__":

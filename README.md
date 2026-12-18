@@ -105,6 +105,19 @@ The WebSocket protocol (JSON control messages plus 16 kHz 16-bit mono PCM audio)
 | `BUDDY_MODEL` | same as `ASSISTANT_MODEL` |
 | `BUDDY_DB` | `~/.config/mac-assistant/buddy.db` |
 
+### Mickey on the Arduino UNO Q (hands-free)
+The face can also run on an Arduino UNO Q with the same 3.2" touch shield (that app lives in its own repo). The Mac does the listening, thinking, talking and camera; the board shows the face over Wi-Fi.
+
+```bash
+./mickey.sh        # starts Ollama and the brain if needed, then listens for "Hey Mickey"
+```
+- **"Hey Mickey"** wakes him (its own model: `uv run train_wake.py --word mickey`, add `--record` to train on your voice). After each answer he keeps listening for 20 s (`MICKEY_CHAT_WINDOW`), so you don't repeat the wake word; then he goes back to sleep.
+- **Sounds:** his voice and mood chirps play on the Mac's current speaker, in a separate player process so unplugging a monitor or headphones can't crash him.
+- **Camera:** "what do you see?" takes one photo with the Mac's built-in camera, describes it with Apple Vision in memory and never saves it. Build the helper once: `swiftc -O look.swift -o ~/.cache/mac-assistant/look`.
+- **Weather** uses the city you name, else `BUDDY_CITY` or `~/.config/mac-assistant/home_city`.
+- **Offline:** chat, voice and camera need no internet; weather and web search do.
+- The board link needs the token from the board app's `data/link_token`, copied to `~/.config/mac-assistant/mickey_link_token`.
+
 ### Robot face (`robot_firmware/`)
 A PlatformIO project with animated eyes for the 8 emotions. Tap the screen to step through them, or type an emotion name in the Serial Monitor. It runs at about 20 fps.
 
